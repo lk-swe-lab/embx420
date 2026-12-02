@@ -48,11 +48,20 @@ def main():
     for source, spec, name in specs:
         inputs = [source, ROOT / 'src/cmd_lines.c']
         defines = []
+        if name == 'cat':
+            defines += ['-DMODULE_EXECUTION=cmd_cat_worker']
+        if name == 'ls':
+            defines += ['-DMODULE_LIST_FILES']
+        if name == 'hello':
+            defines += ['-DHELLO_MCP_TOOL']
+        if name in ('hello', 'ls', 'stat', 'cat'):
+            inputs.append(ROOT / 'src/cmd_metadata.c')
         if name in ('help', 'exit', 'pkg'):
             defines += ['-DMODULE_BIND=' + name + '_bind']
         if name == 'pkg':
             inputs = [source, ROOT / 'src/module_pkg.c', ROOT / 'src/cmd_metadata.c', ROOT / 'src/module_usage.c', *[ROOT / ('src/' + p + '.c')
-                      for p in ('pkg_store', 'pkg_fs', 'pkg_json', 'pkg_schema')]]
+                      for p in ('pkg_store', 'pkg_fs', 'pkg_json', 'pkg_schema',
+                                'pkg_inventory', 'pkg_list', 'pkg_native')]]
             defines += ['-DMODULE_REFRESH=pkg_refresh', '-DAISHELL_NATIVE_PACKAGE']
         if name == 'traverse':
             inputs = [source, ROOT / 'src/traverse.c']

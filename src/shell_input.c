@@ -10,17 +10,21 @@
 #include <string.h>       /* strerror. */
 
 /* Purpose: Read one command line without consuming builtin data bytes.
- * Args: line receives owned bytes; length receives size excluding NUL.
- * Rets: 1 line, 0 EOF, -1 resource/I/O error, -2 embedded NUL syntax error.
- * Notes: Borrow stdin; retry EINTR; drain invalid NUL lines through newline.
+ * Args: line receives owned bytes; length receives size; limit is 0 or max;
+ * wait_input is NULL or waits for input without reading it.
+ * Rets: 1 line, 0 EOF, -1 resource/I/O error, -2 NUL, -3 over limit.
+ * Notes: Borrow stdin; retry EINTR; drain invalid lines through newline.
  */
-static int read_line(char **line, size_t *length)
+static int read_line(char **line, size_t *length, size_t limit,
+                     int (*wait_input)(void))
 {
     size_t size = 0;
     size_t capacity = 0;
     int invalid = 0;
     for (;;) {
         char byte = '\0';
+        if (wait_input && wait_input() < 0)
+            return -1;
         ssize_t got = read(STDIN_FILENO, &byte, 1);
         if (got < 0) {
             if (errno == EINTR)
@@ -29,7 +33,7 @@ static int read_line(char **line, size_t *length)
         }
         if (got == 0 || byte == '\n') {
             if (invalid)
-                return -2;
+                return invalid;
             if (got == 0 && size == 0)
                 return 0;
             if (*line == NULL) {
@@ -41,16 +45,20 @@ static int read_line(char **line, size_t *length)
             *length = size;
             return 1;
         }
-        if (byte == '\0')
-            invalid = 1;
         if (invalid)
             continue;
+        if (byte == '\0' || (limit && size == limit)) {
+            invalid = byte == '\0' ? -2 : -3;
+            continue;
+        }
         if (size + 1 >= capacity) {
             if (capacity > SIZE_MAX / 2) {
                 errno = EOVERFLOW;
                 return -1;
             }
             size_t next = capacity == 0 ? 256 : capacity * 2;
+            if (limit && next - 1 > limit)
+                next = limit + 1;
             char *grown = realloc(*line, next);
             if (grown == NULL)
                 return -1;
@@ -126,11 +134,11 @@ static int split_line(char *line, size_t length, int *argc, char ***argv)
 }
 
 /* Purpose: Execute commands through EOF or exit using invocation-owned lines.
- * Args: none.
+ * Args: limit is 0 or the line byte limit; wait_input is optional.
  * Rets: Last nonblank status, initially 0; 1 on input/resource/output failure.
  * Notes: Commands and parser share borrowed stdin without parser read-ahead.
  */
-int shell_loop(void)
+int shell_loop_wait(size_t limit, int (*wait_input)(void))
 {
     int status = 0;
     int interactive = isatty(STDIN_FILENO);
@@ -142,13 +150,15 @@ int shell_loop(void)
             return 1;
         char *line = NULL;
         size_t length = 0;
-        int result = read_line(&line, &length);
+        int result = read_line(&line, &length, limit, wait_input);
         if (result <= 0) {
             free(line);
             if (result == 0)
                 return status;
-            if (result == -2) {
-                fputs("main: syntax error: NUL byte\n", stderr);
+            if (result == -2 || result == -3) {
+                fputs(result == -2 ? "main: syntax error: NUL byte\n"
+                                   : "aishell: syntax error: line too long\n",
+                      stderr);
                 status = 2;
                 continue;
             }
@@ -157,8 +167,15 @@ int shell_loop(void)
         }
         int argc = 0;
         char **argv = NULL;
-        result = split_line(line, length, &argc, &argv);
         int stop = 0;
+        if (shell_line_executor) {
+            status = shell_line_executor(line, &stop, status);
+            free(line);
+            if (stop || ferror(stdout))
+                return status;
+            continue;
+        }
+        result = split_line(line, length, &argc, &argv);
         if (result != 0)
             status = result;
         else if (argc != 0)
@@ -169,3 +186,13 @@ int shell_loop(void)
             return status;
     }
 }
+
+/* Purpose: Run a bounded loop without an input wait hook.
+ * Args: limit is 0 or the line byte limit. Rets: Shell status.
+ */
+int shell_loop_bounded(size_t limit) { return shell_loop_wait(limit, NULL); }
+
+/* Purpose: Keep the legacy shell's unbounded input policy.
+ * Args: none. Rets: shell status.
+ */
+int shell_loop(void) { return shell_loop_bounded(0); }

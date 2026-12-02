@@ -1,4 +1,5 @@
 #include "cmd_hello.h" /* cmd_spec_t. */
+#include "cmd_metadata.h" /* cmd_help_export. */
 #include <argtable3.h> /* Argument entries, parsing, cleanup. */
 #include <errno.h>     /* errno, EINVAL, ENOMEM. */
 #include <getopt.h>    /* optarg, optind, opterr, optopt. */
@@ -6,10 +7,31 @@
 #include <stdio.h>     /* FILE, fprintf, fputs, fflush, ferror, clearerr. */
 #include <stdlib.h>    /* malloc, free. */
 #include <string.h>    /* memcpy, strcmp, strncmp, strlen, strchr. */
+#ifdef HELLO_MCP_TOOL
+#include "mcp_text_abi.h" /* Optional text tool descriptor. */
+#include "module_abi.h"   /* AISHELL_EXPORT. */
+#endif
 
-enum { NAME, HELP, END, ARG_COUNT };
+enum {
+    NAME,
+    HELP,
+    END,
+    ARG_COUNT
+};
 
-static const char long_help[] = "Print a greeting. Default name: world.";
+#define HELLO_DEFAULT "world"
+static const char long_help[] = "Print a greeting. Default name: "
+                                HELLO_DEFAULT ".";
+
+/* Purpose: Write the greeting for either caller.
+ * Args: out is borrowed; name is borrowed or NULL for the default.
+ * Rets: 0 on success, -1 on output failure.
+ */
+static int hello_render(FILE *out, const char *name)
+{
+    return fprintf(out, "Hello, %s!\n", name ? name : HELLO_DEFAULT) < 0
+               ? -1 : 0;
+}
 
 /* Purpose: Build fresh argument definitions for each use.
  * Args: table receives owned entries.
@@ -20,6 +42,7 @@ static int arguments_build(void **table)
     table[NAME] = arg_str0(NULL, "name", "NAME", "Set the greeting name.");
     table[HELP] = arg_lit0("h", "help", "Show help and exit.");
     table[END] = arg_end(20);
+
     if (arg_nullcheck(table)) {
         errno = ENOMEM;
         return -1;
@@ -54,6 +77,7 @@ int hello_visit_arguments(hello_argument_visitor visit, void *context)
     }
     void *table[ARG_COUNT] = {0};
     int status = arguments_build(table);
+
     if (status == 0) {
         for (int i = 0; i < END; ++i) {
             if (visit(table[i], context) != 0) {
@@ -63,6 +87,7 @@ int hello_visit_arguments(hello_argument_visitor visit, void *context)
         }
     }
     arg_freetable(table, ARG_COUNT);
+
     return status;
 }
 
@@ -76,30 +101,38 @@ static int hello_run(int argc, char **argv)
         fputs("hello: invalid module arguments\n", stderr);
         return 2;
     }
+
     for (int i = 0; i < argc; ++i) {
         if (argv[i] == NULL) {
             fputs("hello: invalid module arguments\n", stderr);
             return 2;
         }
     }
+    int export_status = cmd_help_export(&cmd_hello_spec, argc, argv);
+    if (export_status >= 0)
+        return export_status;
     /* Reject malformed short clusters that can stall dependency parsing.
      * Do not inspect option values or tokens after the explicit boundary.
      */
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--") == 0)
+        if (strcmp(argv[i], "--") == 0) {
             break;
+        }
         /* Skip separated values for Argtable's unambiguous name prefixes.
          * Argtable still performs all option validation and parsing.
          */
         size_t length = strlen(argv[i]);
         if (length >= 3 && length <= strlen("--name") &&
-            strncmp(argv[i], "--name", length) == 0) {
-            if (i + 1 < argc)
+            strncmp(argv[i], "--name", length) == 0
+        ) {
+            if (i + 1 < argc) {
                 ++i;
+            }
             continue;
         }
         if (argv[i][0] == '-' && argv[i][1] != '\0' && argv[i][1] != '-' &&
-            strchr(argv[i] + 2, '-') != NULL) {
+            strchr(argv[i] + 2, '-') != NULL
+        ) {
             fputs("hello: invalid short option cluster\n", stderr);
             return 2;
         }
@@ -107,13 +140,16 @@ static int hello_run(int argc, char **argv)
     void *table[ARG_COUNT] = {0};
     char **copy = NULL;
     int status = 1;
-    if (arguments_build(table) != 0)
+    if (arguments_build(table) != 0) {
         goto failure;
-    if ((size_t)argc + 1 > SIZE_MAX / sizeof(*copy))
+    }
+    if ((size_t)argc + 1 > SIZE_MAX / sizeof(*copy)) {
         goto failure;
+    }
     copy = malloc(((size_t)argc + 1) * sizeof(*copy));
-    if (copy == NULL)
+    if (copy == NULL) {
         goto failure;
+    }
     memcpy(copy, argv, (size_t)argc * sizeof(*copy));
     copy[argc] = NULL;
     char *saved_optarg = optarg;
@@ -131,18 +167,22 @@ static int hello_run(int argc, char **argv)
      * Accept only this single diagnostic; keep all other errors.
      */
     if (errors == 1 && end->count == 1 && end->error[0] == ARG_EMISSARG &&
-        name->count == 1 && name->sval[0] != NULL && name->sval[0][0] == '\0')
+        name->count == 1 && name->sval[0] != NULL && name->sval[0][0] == '\0'
+    ) {
         errors = 0;
+    }
     if (errors != 0) {
         arg_print_errors(stderr, table[END], "hello");
         status = 2;
         goto done;
     }
     struct arg_lit *help = table[HELP];
-    if (help->count)
+    if (help->count) {
         help_print(stdout, table);
-    else
-        fprintf(stdout, "Hello, %s!\n", name->count ? name->sval[0] : "world");
+    }
+    else {
+        hello_render(stdout, name->count ? name->sval[0] : NULL);
+    }
     if (fflush(stdout) != 0 || ferror(stdout)) {
         clearerr(stdout);
         goto failure;
@@ -164,10 +204,12 @@ done:
 static void hello_usage(FILE *out)
 {
     void *table[ARG_COUNT] = {0};
-    if (arguments_build(table) == 0)
+    if (arguments_build(table) == 0) {
         help_print(out, table);
-    else
+    }
+    else {
         fputs("hello: allocation failure\n", out);
+    }
     arg_freetable(table, ARG_COUNT);
 }
 
@@ -183,11 +225,66 @@ static int hello_metadata(cmd_metadata_visitor visit, void *context)
     }
     void *table[ARG_COUNT] = {0};
     int status = arguments_build(table);
-    if (status == 0 && visit(table, context) != 0)
+
+    if (status == 0 && visit(table, context) != 0) {
         status = -1;
+    }
     arg_freetable(table, ARG_COUNT);
+
     return status;
 }
 
-cmd_spec_t cmd_hello_spec = {"hello",   "Print a greeting.", long_help,
-                             hello_run, hello_usage,         hello_metadata};
+cmd_spec_t cmd_hello_spec = {
+    "hello",              /* name: command name. */
+    "Print a greeting.",  /* summary: short description. */
+    long_help,            /* long_help: detailed help text. */
+    hello_run,            /* run: parse arguments and run the command. */
+    hello_usage,          /* print_usage: print usage and option help. */
+    hello_metadata        /* visit_metadata: expose options to exporters. */
+};
+
+#ifdef HELLO_MCP_TOOL
+typedef struct {
+    aishell_text_field_visitor visit;
+    void *context;
+} hello_tool_visit;
+
+/* Purpose: Describe the real Argtable string argument, not CLI help.
+ * Args: table and opaque visit state are borrowed for this call.
+ * Rets: 0 on success, nonzero on unsupported grammar or visitor failure.
+ */
+static int hello_tool_field(void **table, void *opaque)
+{
+    hello_tool_visit *state = opaque;
+    const struct arg_str *name = table[NAME];
+    const struct arg_hdr *header = &name->hdr;
+    if (!header->longopts || strchr(header->longopts, ',') ||
+        header->mincount != 0 || header->maxcount != 1)
+        return -1;
+    return state->visit(header->longopts, header->glossary, HELLO_DEFAULT,
+                        state->context);
+}
+
+/* Purpose: Expose the module's optional string input to a typed caller.
+ * Args: visit and context are borrowed. Rets: 0 on success, -1 otherwise.
+ */
+static int hello_tool_describe(aishell_text_field_visitor visit, void *context)
+{
+    if (!visit)
+        return -1;
+    hello_tool_visit state = {visit, context};
+    return cmd_hello_spec.visit_metadata(hello_tool_field, &state);
+}
+
+/* Purpose: Opt the hello module into the typed tool route.
+ * Args: none. Rets: Immutable module-owned descriptor.
+ */
+AISHELL_EXPORT const aishell_text_tool_v1 *aishell_text_tool_entry_v1(void)
+{
+    static const aishell_text_tool_v1 tool = {
+        sizeof(tool), AISHELL_TEXT_TOOL_V1, &cmd_hello_spec,
+        hello_tool_describe, hello_render
+    };
+    return &tool;
+}
+#endif

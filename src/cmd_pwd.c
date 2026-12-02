@@ -153,9 +153,23 @@ static void pwd_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Export the same options used by the parser.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int pwd_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int ok = arguments_build(table) == 0 && visit(table, context) == 0;
+    arg_freetable(table, ARG_COUNT);
+    return ok ? 0 : -1;
+}
+
 cmd_spec_t cmd_pwd_spec = {"pwd",
                            "Print physical working directory.",
                            "Print physical working directory; ignore PWD.",
                            pwd_run,
                            pwd_usage,
-                           NULL};
+                           pwd_metadata};

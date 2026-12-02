@@ -3,16 +3,18 @@
 #include "cmd_metadata.h" /* cmd_metadata_write. */
 #include "module_usage.h" /* Schema-3 usage-only exporter. */
 #include "module_abi.h"   /* Public host callbacks only. */
-#include "pkg_record.h"   /* Shared bounded record validation/copy. */
-#include "pkg_schema.h"   /* pkg_text, pkg_array_has. */
+#include "pkg_inventory.h" /* Native inventory and pkg list API. */
+#include "pkg_native.h"   /* Native lookup and publication. */
+#include "pkg_record.h"   /* record_free. */
+#include "pkg_schema.h"   /* pkg_text. */
 #include "pkg_fs.h"       /* No-follow filesystem and root locking. */
 #include <dirent.h>       /* fdopendir, readdir, closedir. */
 #include <errno.h>        /* errno, ENOENT, EEXIST. */
-#include <fcntl.h>        /* openat, renameat2, AT_*, O_*, RENAME_NOREPLACE. */
+#include <fcntl.h>        /* openat, O_*. */
 #include <stdlib.h>       /* free, getenv. */
-#include <string.h>       /* strcmp, strlen, memchr, strncmp, memcpy. */
-#include <sys/stat.h>     /* mkdirat, fstatat, fchmod, fchmodat, struct stat. */
-#include <unistd.h>       /* close, write, fsync, getpid, geteuid, unlinkat. */
+#include <string.h>       /* strcmp, strlen, strncmp, memcpy. */
+#include <sys/stat.h>     /* fchmod. */
+#include <unistd.h>       /* close, write, fsync, getpid, unlinkat. */
 
 static const aishell_host_v1 *host;
 static unsigned long sequence;
@@ -50,30 +52,6 @@ const cmd_spec_t *find_command(const char *name)
     return host->find(host->context, name);
 }
 
-/* Purpose: Check bounded decimal version syntax before constructing paths.
- * Args: value borrows a version token.
- * Rets: Nonzero if valid.
- */
-static int valid_version(const char *value)
-{
-    if (value == NULL || strlen(value) > 17)
-        return 0;
-    for (int part = 0; part < 3; ++part) {
-        if (*value < '0' || *value > '9' ||
-            (*value == '0' && value[1] >= '0' && value[1] <= '9'))
-            return 0;
-        unsigned int number = 0;
-        while (*value >= '0' && *value <= '9') {
-            number = number * 10 + (unsigned int)(*value++ - '0');
-            if (number > 65535)
-                return 0;
-        }
-        if (part < 2 && *value++ != '.')
-            return 0;
-    }
-    return *value == '\0';
-}
-
 /* Purpose: Diagnose a recoverable package failure without disabling the host.
  * Args: message borrows fixed diagnostic text.
  * Rets: -1.
@@ -84,43 +62,6 @@ static int failure(const char *message)
     return -1;
 }
 
-/* Purpose: Read schema-2/3 native packages using shared validators.
- * Args: fd borrows package directory; record receives ownership; managed
- *       selects installed directory ownership checks.
- * Rets: 0 valid; -1 invalid or executable-only legacy package.
- */
-static int shared_record(int fd, pkg_record *record, int managed)
-{
-    if (record_read(fd, record, 0, managed) != 0)
-        return -1;
-    const pj_value *schema = pj_get(record->manifest, "schema_version");
-    if (schema == NULL ||
-        (strcmp(schema->text, "2") && strcmp(schema->text, "3")))
-        return failure("executable-only schema-1 packages are unsupported; "
-                       "rebuild as schema-2 shared modules");
-    return 0;
-}
-
-/* Purpose: Read a safe active-selection file with exact version contents.
- * Args: active is borrowed; name is validated; output receives owned text.
- * Rets: 0 present, 1 absent, -1 unsafe/corrupt.
- */
-static int selection_read(int active, const char *name, char **output)
-{
-    size_t length = 0;
-    struct stat info;
-    *output = pkg_read_file(active, name, 24, &length, &info);
-    if (*output == NULL)
-        return errno == ENOENT ? 1 : -1;
-    if (info.st_uid != geteuid() || (info.st_mode & 0022) != 0 ||
-        memchr(*output, 0, length) || !valid_version(*output)) {
-        free(*output);
-        *output = NULL;
-        return -1;
-    }
-    return 0;
-}
-
 /* Purpose: Atomically change one active selection without unsafe replacement.
  * Args: active borrows a locked private directory; name/version are valid;
  *       NULL version removes selection without deleting immutable libraries.
@@ -129,7 +70,7 @@ static int selection_read(int active, const char *name, char **output)
 static int selection_write(int active, const char *name, const char *version)
 {
     char *old = NULL;
-    int state = selection_read(active, name, &old);
+    int state = pkg_selection_read(active, name, &old);
     free(old);
     if (state < 0)
         return -1;
@@ -257,32 +198,6 @@ static int activate_record(const char *directory, const pkg_record *record,
                           names, count, publish);
 }
 
-/* Purpose: Open/validate a particular immutable installed release.
- * Args: root is locked; name/version validated; record receives ownership;
- *       path receives absolute directory spelling.
- * Rets: 0 valid, -1 absent/corrupt.
- */
-static int installed_record(pkg_root *root, const char *name,
-                            const char *version, pkg_record *record,
-                            char path[4096])
-{
-    char leaf[90];
-    snprintf(leaf, sizeof(leaf), "%s-%s", name, version);
-    int n = snprintf(path, 4096, "%s/%s", root->path, leaf);
-    if (n < 0 || n >= 4096)
-        return -1;
-    int fd = pkg_child_dir(root->root, leaf, 0, 1);
-    if (fd < 0)
-        return -1;
-    int result = shared_record(fd, record, 1);
-    if (close(fd))
-        result = -1;
-    if (result == 0 &&
-        (strcmp(record->name, name) || strcmp(record->version, version)))
-        result = -1;
-    return result;
-}
-
 /* Purpose: Remember active identities to hide missing selections safely.
  * Args: name borrows a validated package identity.
  * Rets: Process-lifetime tracking slot, or NULL on bounded capacity.
@@ -372,7 +287,8 @@ void pkg_refresh(void)
         }
         observed_package *item = observe(entry->d_name);
         char *version = NULL;
-        if (item == NULL || selection_read(active, entry->d_name, &version)) {
+        if (item == NULL ||
+            pkg_selection_read(active, entry->d_name, &version)) {
             failure("corrupt active selection; ignored");
             free(version);
             continue;
@@ -384,9 +300,9 @@ void pkg_refresh(void)
         }
         pkg_record record = {0};
         char path[4096];
-        int result =
-            installed_record(&root, item->name, version, &record, path);
-        if (!result)
+        int result = -1;
+        if (pkg_native_lookup(&root, item->name, version, &record, path,
+                              stderr) == PKG_RELEASE_FOUND)
             result = activate_record(path, &record, 1);
         if (result == 0) {
             snprintf(item->version, sizeof(item->version), "%s", version);
@@ -423,7 +339,34 @@ hidden:
         }
 }
 
-/* Purpose: Stage and atomically select an immutable local release.
+typedef struct {
+    int active;
+    int selected;
+} install_selection;
+
+/* Purpose: Check the staged modules before publication, without activation.
+ * Args: path and record borrow the staged release.
+ * Rets: 0 on acceptance, nonzero on rejection.
+ */
+static int install_preflight(const char *path, const pkg_record *record)
+{
+    return activate_record(path, record, 0);
+}
+
+/* Purpose: Select the published release under the existing store lock.
+ * Args: record borrows the release; context borrows selection state.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int install_select(const pkg_record *record, void *context)
+{
+    install_selection *selection = context;
+    if (selection_write(selection->active, record->name, record->version))
+        return -1;
+    selection->selected = 1;
+    return 0;
+}
+
+/* Purpose: Publish an immutable native release, then select it.
  * Args: source borrows a trusted local directory path.
  * Rets: 0 committed, -1 rejected or I/O failure.
  * Notes: A published but unselected release is retained on selection failure.
@@ -432,83 +375,53 @@ static int install(const char *source)
 {
     pkg_root root = {-1, -1, NULL};
     pkg_record record = {0};
-    int src = -1, stage_fd = -1, active = -1, result = -1;
-    int staged = 0, committed = 0, selected = 0;
-    char stage[80] = "", final[90], path[4096];
-    src = pkg_dir_open(source);
-    if (src < 0 || pkg_install_disjoint(src) || shared_record(src, &record, 0))
+    install_selection selection = {.active = -1};
+    const pkg_native_cli_hooks cli = {
+        .preflight = install_preflight,
+        .select = install_select,
+        .context = &selection,
+        .sequence = &sequence,
+    };
+    pkg_native_install_status status = PKG_NATIVE_REJECTED;
+
+    int close_failed;
+    int src = pkg_native_source_open(source, &record, stderr);
+    if (src < 0)
         goto done;
     /* Reserve bounded tracking before any persistent selection change. */
     observed_package *item = explicit_only() ? observe(record.name) : NULL;
     if ((explicit_only() && item == NULL) || pkg_root_open(&root, 1))
         goto done;
-    active = pkg_child_dir(root.root, ".active", 1, 1);
-    if (active < 0)
+    selection.active = pkg_child_dir(root.root, ".active", 1, 1);
+    if (selection.active < 0)
         goto done;
     char *old = NULL;
-    int state = selection_read(active, record.name, &old);
+    int state = pkg_selection_read(selection.active, record.name, &old);
     free(old);
     if (state < 0)
         goto done;
-    snprintf(final, sizeof(final), "%s-%s", record.name, record.version);
-    struct stat exists;
-    if (fstatat(root.root, final, &exists, AT_SYMLINK_NOFOLLOW) == 0 ||
-        errno != ENOENT)
-        goto done;
-    snprintf(stage, sizeof(stage), ".tmp-%ld-%lu", (long)getpid(), sequence++);
-    if (mkdirat(root.root, stage, 0700))
-        goto done;
-    staged = 1;
-    if (fchmodat(root.root, stage, 0700, AT_SYMLINK_NOFOLLOW))
-        goto done;
-    stage_fd = pkg_child_dir(root.root, stage, 0, 1);
-    if (stage_fd < 0 || stage_copy(src, stage_fd, &record))
-        goto done;
-    /* Validate the exact copied modules, never mutable source-library bytes. */
-    int n = snprintf(path, sizeof(path), "%s/%s", root.path, stage);
-    if (n < 0 || (size_t)n >= sizeof(path) || activate_record(path, &record, 0))
-        goto done;
-    if (renameat2(root.root, stage, root.root, final, RENAME_NOREPLACE))
-        goto done;
-    committed = 1;
-    if (selection_write(active, record.name, record.version))
-        goto done;
-    selected = 1;
-    if (item != NULL)
+    status = pkg_native_publish(&root, src, &record, &cli, NULL);
+    if (selection.selected && item != NULL)
         item->allowed = 1;
-    result = 0;
 done:
-    if (staged && !committed) {
-        if (stage_fd < 0)
-            stage_fd = pkg_child_dir(root.root, stage, 0, 1);
-        if (stage_fd >= 0 && payload_delete(stage_fd, &record) == 0 &&
-            unlink_recorded(stage_fd, "pkg.json", 0) == 0)
-            unlinkat(root.root, stage, AT_REMOVEDIR);
-        else if (stage_fd < 0)
-            unlinkat(root.root, stage, AT_REMOVEDIR);
-    }
-    if (stage_fd >= 0 && close(stage_fd))
-        result = -1;
-    if (src >= 0 && close(src))
-        result = -1;
-    if (active >= 0 && close(active))
-        result = -1;
-    if (pkg_root_close(&root))
-        result = -1;
-    if (!result)
+    close_failed = src >= 0 && close(src) != 0;
+    if (selection.active >= 0 && close(selection.active) != 0)
+        close_failed = 1;
+    if (pkg_root_close(&root) != 0)
+        close_failed = 1;
+    int installed = status == PKG_NATIVE_INSTALLED && !close_failed;
+    if (installed)
         printf("Installed %s %s\n", record.name, record.version);
     record_free(&record);
-    if (result) {
-        if (selected)
-            failure("selection committed; close failed; "
-                    "inspect pkg info before retry");
-        else
-            failure(committed ? "release retained; selection failed; "
-                                "inspect pkg info before retry"
-                              : "install rejected: "
-                                "package/ABI/conflict/state/I/O");
-    }
-    return result;
+    if (installed)
+        return 0;
+    if (selection.selected)
+        return failure("selection committed; close failed; "
+                       "inspect pkg info before retry");
+    return failure(status == PKG_NATIVE_PUBLISHED_WITH_ERROR
+                       ? "release retained; selection failed; "
+                         "inspect pkg info before retry"
+                       : "install rejected: package/ABI/conflict/state/I/O");
 }
 
 /* Purpose: Select an installed version or deactivate while retaining payloads.
@@ -523,15 +436,26 @@ static int select_version(const char *name, const char *version)
     pkg_root root;
     if (pkg_root_open(&root, 0))
         return failure("package store unavailable");
-    int active = pkg_child_dir(root.root, ".active", 0, 1);
+    pkg_fs_status active_status;
+    int active = pkg_child_dir_checked(root.root, ".active", 0, 1,
+                                       &active_status);
     int result = -1, committed = 0;
     pkg_record record = {0};
     char path[4096];
-    if (active >= 0) {
-        if (version == NULL ||
-            (!installed_record(&root, name, version, &record, path) &&
-             !activate_record(path, &record, 0)))
+    int may_select = active >= 0 ||
+                     (version != NULL && active_status == PKG_FS_ABSENT);
+    if (may_select &&
+        (version == NULL ||
+         (pkg_native_lookup(&root, name, version, &record, path, stderr) ==
+              PKG_RELEASE_FOUND &&
+          !activate_record(path, &record, 0)))) {
+        /* The first valid selection after install-only needs a directory. */
+        if (active < 0)
+            active = pkg_child_dir(root.root, ".active", 1, 1);
+        if (active >= 0)
             result = selection_write(active, name, version);
+    }
+    if (active >= 0) {
         committed = result == 0;
         if (committed && item != NULL) {
             item->allowed = version != NULL;
@@ -562,80 +486,45 @@ static int select_version(const char *name, const char *version)
     return 0;
 }
 
-/* Purpose: Show all retained validated versions with explicit active selection.
- * Args: name is an optional exact filter, NULL for list.
- * Rets: 0 success, -1 unavailable/absent target/state failure.
+/* Purpose: Print one native list row using the existing CLI format.
+ * Args: row is borrowed; context is the output stream.
+ * Rets: 0; the CLI checks output failure after dispatch as before.
  */
-static int inventory(const char *name)
+static int print_list_row(const pkg_list_row *row, void *context)
 {
-    pkg_root root;
-    int opened = pkg_root_open(&root, 0);
-    if (opened == 1)
-        return name == NULL ? 0 : failure("package not found");
-    if (opened)
-        return failure("store unavailable");
-    int active = pkg_child_dir(root.root, ".active", 0, 1);
-    int copy = openat(root.root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *dir = copy < 0 ? NULL : fdopendir(copy);
-    int found = 0;
-    int scan_failed = dir == NULL;
-    if (dir != NULL) {
-        for (;;) {
-            errno = 0;
-            struct dirent *entry = readdir(dir);
-            if (entry == NULL) {
-                if (errno != 0)
-                    scan_failed = 1;
-                break;
-            }
-            if (entry->d_name[0] == '.')
-                continue;
-            int fd = pkg_child_dir(root.root, entry->d_name, 0, 1);
-            pkg_record record = {0};
-            if (fd >= 0 && !shared_record(fd, &record, 1) &&
-                (name == NULL || !strcmp(name, record.name))) {
-                char expected[90];
-                snprintf(expected, sizeof(expected), "%s-%s", record.name,
-                         record.version);
-                if (!strcmp(expected, entry->d_name)) {
-                    char *selected = NULL;
-                    int state = active < 0 ? 1
-                                           : selection_read(active, record.name,
-                                                            &selected);
-                    int current =
-                        state == 0 && !strcmp(selected, record.version);
-                    printf("%s %s%s\n", record.name, record.version,
-                           current ? " active" : " retained");
-                    if (name) {
-                        printf("Description: %s\n", record.description);
-                        fputs("Commands:", stdout);
-                        const pj_value *names =
-                            pj_get(record.manifest, "commands");
-                        for (const pj_value *p = names->child; p; p = p->next)
-                            printf(" %s", p->text);
-                        putchar('\n');
-                    }
-                    free(selected);
-                    found = 1;
-                }
-            }
-            if (fd >= 0 && close(fd))
-                scan_failed = 1;
-            record_free(&record);
-        }
-        if (closedir(dir))
-            scan_failed = 1;
-    } else if (copy >= 0) {
-        close(copy);
-    }
-    if (active >= 0 && close(active))
-        scan_failed = 1;
-    int status = pkg_root_close(&root);
-    if (scan_failed || status)
-        return failure("inventory scan failed");
-    if (name != NULL && !found)
-        return failure("package not found or invalid state");
+    fprintf(context, "%s %s %s\n", row->name, row->version,
+            pkg_selection_text(row->selection));
     return 0;
+}
+
+/* Purpose: Show detailed information for one matched release.
+ * Args: row/record are borrowed; context is the output stream.
+ * Rets: 0; the CLI checks output failure after dispatch.
+ */
+static int print_info(const pkg_list_row *row, const pkg_record *record,
+                      void *context)
+{
+    FILE *out = context;
+    print_list_row(row, out);
+    fprintf(out, "Description: %s\nCommands:", record->description);
+    const pj_value *names = pj_get(record->manifest, "commands");
+    for (const pj_value *p = names->child; p; p = p->next)
+        fprintf(out, " %s", p->text);
+    fputc('\n', out);
+    return 0;
+}
+
+/* Purpose: Use the host provider, or the same source on earlier hosts.
+ * Args: request is the normalized list request.
+ * Rets: Operation status.
+ */
+static int run_list(pkg_list_request request)
+{
+    if (host->size >= offsetof(aishell_host_v1, pkg_list) +
+                          sizeof(host->pkg_list) && host->pkg_list)
+        return host->pkg_list(host->context, request, print_list_row, stdout,
+                              stderr);
+    return pkg_list_run(NULL, request, print_list_row, stdout, stderr);
 }
 
 /* Purpose: Print the local shared-module package grammar and trust boundary.
@@ -644,16 +533,16 @@ static int inventory(const char *name)
  */
 void module_pkg_usage(FILE *out)
 {
-    fputs("Usage: pkg list\n       pkg info NAME\n"
-          "       pkg install [--] DIRECTORY\n"
-          "       pkg use NAME VERSION\n       pkg remove [--] NAME\n"
-          "Local trusted schema-2/3 .so packages only; no downloads.\n"
-          "Install selects a new immutable version and retains old versions.\n"
-          "Use selects a retained version for rollback. Loaded replacements\n"
-          "require shell restart. Remove hides commands, retains versions.\n"
-          "Native modules run in this process, not in a sandbox.\n"
-          "Executable-only schema-1 packages are explicitly unsupported.\n",
-          out);
+    fprintf(out, "Usage: %s\n       pkg info NAME\n"
+            "       pkg install [--] DIRECTORY\n"
+            "       pkg use NAME VERSION\n       pkg remove [--] NAME\n"
+            "Local trusted schema-2/3 .so packages only; no downloads.\n"
+            "Install selects a new immutable version and retains old versions.\n"
+            "Use selects a retained version for rollback. Loaded replacements\n"
+            "require shell restart. Remove hides commands, retains versions.\n"
+            "Native modules run in this process, not in a sandbox.\n"
+            "Executable-only schema-1 packages are explicitly unsupported.\n",
+            pkg_list_usage);
 }
 
 /* Purpose: Dispatch exact local package alternatives with borrowed argv.
@@ -671,13 +560,16 @@ int module_pkg_run(int argc, char **argv)
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
         module_pkg_usage(stdout);
         status = 0;
-    } else if (argc == 2 && !strcmp(argv[1], "list")) {
-        status = inventory(NULL);
+    } else if (argc >= 2 && !strcmp(argv[1], pkg_list_verb)) {
+        pkg_list_request request;
+        if (pkg_list_normalize((size_t)(argc - 2), &request))
+            goto syntax;
+        status = run_list(request);
     } else if (argc == 3 && !strcmp(argv[1], "info") &&
                pkg_name_valid(argv[2])) {
-        status = inventory(argv[2]);
+        status = pkg_inventory_walk(argv[2], print_info, stdout, stderr);
     } else if (argc == 4 && !strcmp(argv[1], "use") &&
-               pkg_name_valid(argv[2]) && valid_version(argv[3])) {
+               pkg_name_valid(argv[2]) && pkg_native_version_valid(argv[3])) {
         status = select_version(argv[2], argv[3]);
     } else if (argc >= 3 && argc <= 4 &&
                (!strcmp(argv[1], "install") || !strcmp(argv[1], "remove"))) {

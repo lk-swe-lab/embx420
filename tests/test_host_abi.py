@@ -38,8 +38,11 @@ static const cmd_spec_t minimal_spec = {.name = "minimal"};
     def test_previous_80_byte_required_prefix_accepted(self):
         self.assertIsNotNone(self.entry(self.host(80)))
 
-    def test_current_88_byte_host_accepted(self):
+    def test_previous_88_byte_host_accepted(self):
         self.assertIsNotNone(self.entry(self.host(88)))
+
+    def test_current_96_byte_host_accepted(self):
+        self.assertIsNotNone(self.entry(self.host(96)))
 
     def test_truncated_required_prefix_rejected(self):
         for size in (72, 79):

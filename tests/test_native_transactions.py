@@ -25,7 +25,9 @@ class NativeTransactions(unittest.TestCase):
         sources = ['src/module_entry.c', 'src/cmd_pkg.c', 'src/module_pkg.c',
                    'src/cmd_metadata.c', 'src/module_usage.c',
                    'src/pkg_store.c', 'src/pkg_fs.c',
-                   'src/pkg_json.c', 'src/pkg_schema.c', 'tests/native_pkg_faults.c']
+                   'src/pkg_json.c', 'src/pkg_schema.c', 'src/pkg_inventory.c',
+                   'src/pkg_list.c', 'src/pkg_native.c',
+                   'tests/native_pkg_faults.c']
         wraps = ['module_pkg_run',
                  'write', 'fsync', 'close', 'renameat', 'renameat2', 'unlinkat']
         flags = shlex.split(os.environ.get('AISHELL_FAULT_CFLAGS', ''))

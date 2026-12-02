@@ -1,6 +1,7 @@
 #ifndef AISHELL_MODULE_ABI_H
 #define AISHELL_MODULE_ABI_H
 #include "cmd_spec.h" /* cmd_spec_t. */
+#include "pkg_list.h" /* Optional list provider signature. */
 #include <stddef.h>   /* size_t. */
 #include <stdint.h>   /* uint32_t. */
 
@@ -23,6 +24,8 @@ typedef struct aishell_host_v1 {
     const cmd_spec_t *(*inspect_command)(void *, const char *);
     /* Optional tail: check size before use; nonzero forbids auto-import. */
     int (*explicit_only)(void *);
+    /* Optional tail: check size; a NULL provider means local fallback. */
+    pkg_list_provider pkg_list;
 } aishell_host_v1;
 
 typedef struct aishell_module_v1 {
@@ -37,7 +40,9 @@ typedef struct aishell_module_v1 {
 typedef const aishell_module_v1 *(*aishell_entry_v1)(const aishell_host_v1 *);
 
 /* Host table/context and returned descriptors are borrowed for process life.
- * Commands run sequentially in the parent; argv lives through run only.
+ * Legacy run callbacks stay sequential in the parent; argv lives through run.
+ * A separate optional export in execution_abi.h permits worker execution.
+ * It does not change this descriptor, cmd_spec_t, or the required host prefix.
  * each callbacks must not mutate the registry. No module retains a visitor.
  * activate borrows arguments during the call and copies published identity.
  * inspect_command loads one single-command module without publication and

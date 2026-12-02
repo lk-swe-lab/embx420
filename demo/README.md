@@ -13,7 +13,8 @@ python3 demo/catalog-demo.py
 Checks empty startup, catalog listing, explicit loading, and a host-only copy.
 Saves actual output in `demo/catalog-demo.log`. For live steps, see
 [host controls](../docs/HOST.md). The old packaging capture is historical.
-Use `--catalog FILE` to demonstrate another collection.
+The default uses `make -s catalog-path` from the repository root. Use
+`--catalog FILE` to select another collection or to run without Make.
 
 ## 2. Pipes, fork, and foreground children
 

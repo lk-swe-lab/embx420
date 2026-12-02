@@ -4,6 +4,31 @@
 #include "module_runtime.h" /* Sequential lifecycle state. */
 #include <stdio.h>          /* fprintf, fflush, ferror, stdout, stderr. */
 
+int (*shell_line_executor)(char *, int *, int);
+static int (*command_executor)(int, char **, int *);
+static int (*loop_control)(int, char **);
+
+/* Purpose: Set the optional shell-loop control handler.
+ * Args: control returns a status, or -1 for an unrecognized control.
+ * Rets: void.
+ */
+void shell_enable_control(int (*control)(int, char **))
+{
+    loop_control = control;
+}
+
+/* Purpose: Enable the new host without linking workers into the old host.
+ * Args: command returns whether it handled argv and sets the status if so;
+ * line handles full lines.
+ * Rets: void. Notes: Configure once, on the main thread, before dispatch.
+ */
+void shell_enable_execution(int (*command)(int, char **, int *),
+                            int (*line)(char *, int *, int))
+{
+    command_executor = command;
+    shell_line_executor = line;
+}
+
 /* Purpose: Invoke an available module with borrowed invocation arguments.
  * Args: argc/argv are borrowed; stop receives exit intent; previous_status
  *       supplies the preceding command result.
@@ -17,6 +42,11 @@ int shell_dispatch(int argc, char **argv, int *stop, int previous_status)
     for (int i = 0; i < argc; ++i)
         if (argv[i] == NULL)
             return 2;
+    if (loop_control) {
+        int status = loop_control(argc, argv);
+        if (status >= 0)
+            return status;
+    }
     if (host_catalog_ready()) {
         int status = host_catalog_control(argc, argv, stop, previous_status);
         if (status >= 0)
@@ -24,15 +54,18 @@ int shell_dispatch(int argc, char **argv, int *stop, int previous_status)
     }
     if (!module_runtime_is_explicit())
         module_runtime_refresh();
-    const cmd_spec_t *spec = find_command(argv[0]);
-    if (spec == NULL) {
-        fprintf(stderr, "main: %s: unknown command\n", argv[0]);
-        return 127;
-    }
     if (fflush(stdout) != 0 || ferror(stdout))
         return 1;
     module_runtime_status(previous_status);
-    int status = spec->run(argc, argv);
+    int status;
+    if (!command_executor || !command_executor(argc, argv, &status)) {
+        const cmd_spec_t *spec = find_command(argv[0]);
+        if (spec == NULL) {
+            fprintf(stderr, "main: %s: unknown command\n", argv[0]);
+            return 127;
+        }
+        status = spec->run(argc, argv);
+    }
     *stop = module_runtime_stopped();
     if (fflush(stdout) != 0 || ferror(stdout))
         return 1;

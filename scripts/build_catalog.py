@@ -27,7 +27,7 @@ class Command(C.Structure):
 
 
 class Host(C.Structure):
-    """Supply ABI identity; no command needs host services to print usage."""
+    """Supply the prior ABI-v1 table; usage needs no host services."""
     _fields_ = [('size', C.c_uint32), ('version', C.c_uint32),
                 ('context', C.c_void_p), ('find', C.c_void_p),
                 ('each', C.c_void_p), ('request_exit', C.c_void_p),
@@ -224,8 +224,8 @@ def build(args):
 def main():
     """Parse paths and report one build diagnostic."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, default=ROOT / 'build/catalog-0.3.1')
-    parser.add_argument('--version', default='0.3.1')
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--version', required=True)
     args = parser.parse_args()
     try:
         print(build(args))

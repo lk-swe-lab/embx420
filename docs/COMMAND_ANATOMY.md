@@ -25,8 +25,9 @@ Follow the [workflow](ADDING_COMMANDS.md) before changing commands.
   implementation symbols and the ABI entry replace the deleted static registry.
 - Specifications supply name, summary, optional long help, run/usage callbacks
   and optional metadata visitor. Parser allocations belong to each invocation;
-  borrowed argv lasts only through the callback. All callbacks execute
-  sequentially in the parent process; no worker threads or fork/exec isolation.
+  borrowed argv lasts only through the callback. Legacy run callbacks execute
+  sequentially in the parent. A separate optional execution export lets the new
+  host run reviewed descriptor-aware commands as pthread workers; see the API.
 - `help`, `help --json` and `--commands-json` use live descriptors. Package
   metadata generates packaging docs and must match actual loaded specs before
   install/use selection; it is not runtime callback storage.

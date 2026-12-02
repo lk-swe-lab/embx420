@@ -7,6 +7,7 @@
 #include <stdlib.h>         /* free, strdup allocation. */
 #include <string.h>         /* strcmp, strlen, strrchr, strdup, memcpy. */
 #include <unistd.h>         /* readlink. */
+#include <stdatomic.h>      /* atomic_int, atomic_load, atomic_store. */
 
 enum { COMMAND_LIMIT = 512, HANDLE_LIMIT = 2048 };
 typedef struct {
@@ -19,6 +20,52 @@ static command_slot slots[COMMAND_LIMIT];
 static size_t slot_count;
 static void *handles[HANDLE_LIMIT];
 static size_t handle_count;
+static const aishell_module_v1 *observed[HANDLE_LIMIT];
+static const aishell_execution_v1 *executions[HANDLE_LIMIT];
+static atomic_int workers;
+static struct {
+    char *name;
+    char *path;
+} externals[64];
+static size_t external_count;
+
+/* Purpose: Find an explicitly trusted executable, never search PATH.
+ * Args: name is borrowed. Rets: session-owned absolute path or NULL.
+ */
+const char *module_runtime_external(const char *name)
+{
+    for (size_t i = 0; i < external_count; ++i)
+        if (!strcmp(name, externals[i].name))
+            return externals[i].path;
+    return NULL;
+}
+
+/* Purpose: Register one explicit NAME=/absolute/path mapping.
+ * Args: mapping is borrowed. Rets: zero registered, 2 rejected.
+ */
+int module_runtime_external_add(const char *mapping)
+{
+    if (atomic_load(&workers) || external_count == 64)
+        return 2;
+    const char *equal = strchr(mapping, '=');
+    if (equal == NULL || equal == mapping || equal - mapping > 60 ||
+        equal[1] != '/' || mapping[0] < 'a' || mapping[0] > 'z')
+        return 2;
+    for (const char *p = mapping; p < equal; ++p)
+        if (!(*p >= 'a' && *p <= 'z') && !(*p >= '0' && *p <= '9') && *p != '-')
+            return 2;
+    char *name = strndup(mapping, (size_t)(equal - mapping));
+    char *path = strdup(equal + 1);
+    if (name == NULL || path == NULL || find_command(name) ||
+        module_runtime_external(name)) {
+        free(name);
+        free(path);
+        return 2;
+    }
+    externals[external_count].name = name;
+    externals[external_count++].path = path;
+    return 0;
+}
 static void (*refreshers[COMMAND_LIMIT])(void);
 static size_t refresh_count;
 static int previous_status;
@@ -77,7 +124,8 @@ static int valid_spec(const cmd_spec_t *spec)
  */
 int register_command(const cmd_spec_t *spec)
 {
-    if (!valid_spec(spec))
+    if (atomic_load(&workers) || !valid_spec(spec) ||
+        module_runtime_external(spec->name))
         return -1;
     const cmd_spec_t *old = find_command(spec->name);
     if (old != NULL)
@@ -129,7 +177,8 @@ static void api_each(void *context,
 static void api_exit(void *context)
 {
     (void)context;
-    stopped = 1;
+    if (!atomic_load(&workers))
+        stopped = 1;
 }
 
 /* Purpose: Return the last dispatch status to process-state modules.
@@ -149,6 +198,8 @@ static int api_previous(void *context)
 static void api_hide(void *context, const char *package)
 {
     (void)context;
+    if (atomic_load(&workers))
+        return;
     for (size_t i = 0; i < slot_count; ++i)
         if (slots[i].package != NULL && !strcmp(slots[i].package, package))
             slots[i].visible = 0;
@@ -161,14 +212,16 @@ static void api_hide(void *context, const char *package)
  */
 static int inspect(const char *path, const aishell_module_v1 **descriptor)
 {
-    if (path == NULL || path[0] != '/' || handle_count == HANDLE_LIMIT)
+    if (atomic_load(&workers) || path == NULL || path[0] != '/' ||
+        handle_count == HANDLE_LIMIT)
         return -1;
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (handle == NULL) {
         fprintf(stderr, "aishell: module %s: %s\n", path, dlerror());
         return -1;
     }
-    handles[handle_count++] = handle;
+    size_t observation = handle_count++;
+    handles[observation] = handle;
     void *symbol = dlsym(handle, AISHELL_ENTRY);
     aishell_entry_v1 entry = NULL;
     if (sizeof(entry) != sizeof(symbol) || symbol == NULL)
@@ -186,6 +239,37 @@ static int inspect(const char *path, const aishell_module_v1 **descriptor)
             if (!strcmp(d->commands[i]->name, d->commands[j]->name))
                 goto invalid;
     }
+    symbol = dlsym(handle, AISHELL_EXECUTION_ENTRY);
+    const aishell_execution_v1 *extension = NULL;
+    if (symbol != NULL) {
+        aishell_execution_entry_fn execution = NULL;
+        if (sizeof(execution) != sizeof(symbol))
+            goto invalid;
+        memcpy(&execution, &symbol, sizeof(execution));
+        extension = execution();
+        if (extension == NULL || extension->size < sizeof(*extension) ||
+            extension->version != AISHELL_EXECUTION_V1 ||
+            extension->count == 0 || extension->count > d->command_count ||
+            extension->commands == NULL)
+            goto invalid;
+        for (size_t i = 0; i < extension->count; ++i) {
+            const aishell_worker_v1 *w = &extension->commands[i];
+            if (w->size != sizeof(*w) || w->name == NULL ||
+                w->prepare == NULL || w->run == NULL || w->destroy == NULL)
+                goto invalid;
+            size_t j = 0;
+            while (j < d->command_count &&
+                   strcmp(w->name, d->commands[j]->name))
+                ++j;
+            if (j == d->command_count)
+                goto invalid;
+            for (j = 0; j < i; ++j)
+                if (!strcmp(w->name, extension->commands[j].name))
+                    goto invalid;
+        }
+    }
+    observed[observation] = d;
+    executions[observation] = extension;
     *descriptor = d;
     return 0;
 invalid:
@@ -216,8 +300,9 @@ static int api_activate(void *context, const char *package, const char *version,
                         size_t count, int publish)
 {
     (void)context;
-    if (package == NULL || version == NULL || paths == NULL || names == NULL ||
-        count == 0 || count > 16 || slot_count + count > COMMAND_LIMIT)
+    if (atomic_load(&workers) || package == NULL || version == NULL ||
+        paths == NULL || names == NULL || count == 0 || count > 16 ||
+        slot_count + count > COMMAND_LIMIT)
         return -1;
     int loaded = 0;
     for (size_t i = 0; i < slot_count; ++i)
@@ -231,6 +316,8 @@ static int api_activate(void *context, const char *package, const char *version,
         for (size_t i = 0; i < slot_count; ++i)
             if (slots[i].package && !strcmp(slots[i].package, package)) {
                 const cmd_spec_t *old = find_command(slots[i].spec->name);
+                if (module_runtime_external(slots[i].spec->name))
+                    return -1;
                 if (old != NULL && old != slots[i].spec)
                     return -1;
             }
@@ -241,7 +328,8 @@ static int api_activate(void *context, const char *package, const char *version,
     }
     const aishell_module_v1 *modules[16];
     for (size_t i = 0; i < count; ++i) {
-        if (names[i] == NULL || inspect(paths[i], &modules[i]) != 0 ||
+        if (names[i] == NULL || module_runtime_external(names[i]) ||
+            inspect(paths[i], &modules[i]) != 0 ||
             modules[i]->command_count != 1 ||
             strcmp(modules[i]->commands[0]->name, names[i]) != 0)
             return -1;
@@ -285,7 +373,7 @@ static void api_identity(void *context, const char *name, const char **package,
         }
 }
 
-static const aishell_host_v1 api = {sizeof(aishell_host_v1),
+static aishell_host_v1 api = {sizeof(aishell_host_v1),
                                     AISHELL_ABI_V1,
                                     NULL,
                                     api_find,
@@ -296,7 +384,17 @@ static const aishell_host_v1 api = {sizeof(aishell_host_v1),
                                     api_hide,
                                     api_identity,
                                     api_inspect_command,
-                                    api_explicit};
+                                    api_explicit,
+                                    NULL};
+
+/* Purpose: Set the explicit host provider before binding any module.
+ * Args: provider is a process-lifetime callback.
+ * Rets: void.
+ */
+void module_runtime_set_pkg_list(pkg_list_provider provider)
+{
+    api.pkg_list = provider;
+}
 
 /* Purpose: Expose the immutable host table without exporting ELF globals.
  * Args: none.
@@ -310,7 +408,7 @@ const aishell_host_v1 *module_runtime_api(void) { return &api; }
  */
 void module_runtime_refresh(void)
 {
-    if (explicit_selection)
+    if (explicit_selection || atomic_load(&workers))
         return;
     for (size_t i = 0; i < refresh_count; ++i)
         refreshers[i]();
@@ -322,6 +420,8 @@ void module_runtime_refresh(void)
  */
 void module_runtime_status(int previous)
 {
+    if (atomic_load(&workers))
+        return;
     previous_status = previous;
     stopped = 0;
 }
@@ -388,6 +488,95 @@ int module_runtime_start(void)
     module_runtime_refresh();
     return 0;
 }
+
+/* Purpose: Borrow an opt-in worker for an already inspected spec.
+ * Args: spec is process-lifetime module storage. Rets: worker or NULL.
+ */
+const aishell_worker_v1 *module_runtime_worker(const cmd_spec_t *spec)
+{
+    for (size_t i = 0; i < handle_count; ++i) {
+        const aishell_module_v1 *d = observed[i];
+        const aishell_execution_v1 *e = executions[i];
+        if (d == NULL || e == NULL)
+            continue;
+        for (size_t j = 0; j < d->command_count; ++j)
+            if (d->commands[j] == spec)
+                for (size_t k = 0; k < e->count; ++k)
+                    if (!strcmp(e->commands[k].name, spec->name))
+                        return &e->commands[k];
+    }
+    return NULL;
+}
+
+/* Purpose: Borrow a compatible provider from the visible ls module only.
+ * Args: none.
+ * Rets: A borrowed process-lifetime provider or NULL.
+ * Notes: No load or publication. Match the exact registered command pointer.
+ */
+const aishell_list_files_v1 *module_runtime_list_files(void)
+{
+    const cmd_spec_t *spec = find_command("ls");
+    if (spec == NULL)
+        return NULL;
+    for (size_t i = 0; i < handle_count; ++i) {
+        const aishell_module_v1 *d = observed[i];
+        if (d == NULL)
+            continue;
+        for (size_t j = 0; j < d->command_count; ++j) {
+            if (d->commands[j] != spec)
+                continue;
+            void *symbol = dlsym(handles[i], AISHELL_LIST_FILES_ENTRY);
+            aishell_list_files_entry_fn entry = NULL;
+            if (symbol == NULL || sizeof(entry) != sizeof(symbol))
+                return NULL;
+            memcpy(&entry, &symbol, sizeof(entry));
+            const aishell_list_files_v1 *p = entry();
+            if (p != NULL && p->size >= sizeof(*p) &&
+                p->version == AISHELL_LIST_FILES_V1 && p->command == spec &&
+                p->collect != NULL && p->release != NULL && p->row != NULL)
+                return p;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* Purpose: Borrow a typed provider for an exact visible command.
+ * Args: name is borrowed. Rets: Valid module-owned provider or NULL.
+ * Notes: Do not load modules. Match the exact registered command pointer.
+ */
+const aishell_text_tool_v1 *module_runtime_text_tool(const char *name)
+{
+    const cmd_spec_t *spec = find_command(name);
+    if (!spec || !spec->visit_metadata)
+        return NULL;
+    for (size_t i = 0; i < handle_count; ++i) {
+        const aishell_module_v1 *d = observed[i];
+        if (!d)
+            continue;
+        for (size_t j = 0; j < d->command_count; ++j) {
+            if (d->commands[j] != spec)
+                continue;
+            void *symbol = dlsym(handles[i], AISHELL_TEXT_TOOL_ENTRY);
+            aishell_text_tool_entry_fn entry = NULL;
+            if (!symbol || sizeof(entry) != sizeof(symbol))
+                return NULL;
+            memcpy(&entry, &symbol, sizeof(entry));
+            const aishell_text_tool_v1 *p = entry();
+            if (p && p->size >= sizeof(*p) &&
+                p->version == AISHELL_TEXT_TOOL_V1 && p->command == spec &&
+                p->describe && p->render)
+                return p;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* Purpose: Freeze host mutation through worker joins.
+ * Args: active selects the invocation lifecycle. Rets: void.
+ */
+void module_runtime_workers(int active) { atomic_store(&workers, active); }
 
 /* Purpose: Retain the old initializer spelling for parser-test callers.
  * Args: none.

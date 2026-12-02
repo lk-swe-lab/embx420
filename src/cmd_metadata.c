@@ -3,9 +3,9 @@
 #include <argtable3.h>    /* arg_hdr, ARG_*, arg_print_syntax. */
 #include <errno.h>        /* errno, EINVAL. */
 #include <limits.h>       /* INT_MAX. */
-#include <stdio.h>        /* open_memstream, fprintf, fputs, fputc, fclose. */
+#include <stdio.h>        /* Streams, formatting and output status. */
 #include <stdlib.h>       /* free. */
-#include <string.h>       /* strlen. */
+#include <string.h>       /* strcmp, strlen. */
 
 struct render_context {
     FILE *out;
@@ -158,4 +158,70 @@ int cmd_metadata_write(FILE *out, const cmd_spec_t *spec)
     if (spec->visit_metadata(command_write, &context) != 0)
         return -1;
     return fflush(out) == 0 && !ferror(out) ? 0 : -1;
+}
+
+/* Purpose: Write Markdown while the command's argument table is alive.
+ * Args: table is borrowed; opaque identifies the output stream and spec.
+ * Rets: 0 on success, -1 on output failure.
+ */
+static int markdown_write(void **table, void *opaque)
+{
+    struct render_context *context = opaque;
+    FILE *out = context->out;
+    const cmd_spec_t *spec = context->spec;
+    fprintf(out, "# %s\n\n%s\n", spec->name, spec->summary);
+    if (spec->long_help != NULL && spec->long_help[0] != '\0')
+        fprintf(out, "\n%s\n", spec->long_help);
+    fprintf(out, "\n## Usage\n\n```text\nUsage: %s", spec->name);
+    arg_print_syntax(out, table, "\n\n");
+    arg_print_glossary(out, table, "  %-20s %s\n");
+    fputs("```\n", out);
+    return ferror(out) ? -1 : 0;
+}
+
+/* Purpose: Write structured command help as Markdown.
+ * Args: out and spec are borrowed.
+ * Rets: 0 on success, -1 on invalid input or render failure.
+ * Notes: The caller stages the document and checks the final flush.
+ */
+int cmd_metadata_write_markdown(FILE *out, const cmd_spec_t *spec)
+{
+    if (!out || !spec || !spec->visit_metadata) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct render_context context = {out, spec};
+    return spec->visit_metadata(markdown_write, &context);
+}
+
+/* Purpose: Print one command's help without performing its operation.
+ * Args: spec and argv are borrowed; argc is the invocation size.
+ * Rets: -1 for normal parsing, 0 on success, 1 on export failure.
+ * Notes: Stage the full document before writing to standard output.
+ */
+int cmd_help_export(const cmd_spec_t *spec, int argc, char **argv)
+{
+    if (argc != 2 || argv == NULL || argv[1] == NULL)
+        return -1;
+    int json = strcmp(argv[1], "--help-json") == 0;
+    if (!json && strcmp(argv[1], "--help-md") != 0)
+        return -1;
+
+    char *text = NULL;
+    size_t length = 0;
+    FILE *stream = open_memstream(&text, &length);
+    if (stream != NULL) {
+        int result = json ? cmd_metadata_write(stream, spec)
+                          : cmd_metadata_write_markdown(stream, spec);
+        if (fclose(stream) == 0 && result == 0 &&
+            fwrite(text, 1, length, stdout) == length &&
+            fflush(stdout) == 0 && !ferror(stdout)) {
+            free(text);
+            return 0;
+        }
+    }
+    free(text);
+    clearerr(stdout);
+    fprintf(stderr, "%s: cannot export command help\n", spec->name);
+    return 1;
 }

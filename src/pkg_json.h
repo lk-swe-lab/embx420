@@ -17,7 +17,7 @@ typedef struct pj_value {
     struct pj_value *child;
     struct pj_value *next;
 } pj_value;
-/* Tree ownership transfers to the caller. Failure returns NULL. */
+/* Own the returned tree. NULL sets errno: EINVAL invalid, ENOMEM allocation. */
 pj_value *pj_parse(const char *data, size_t length);
 void pj_free(pj_value *value);
 const pj_value *pj_get(const pj_value *object, const char *key);

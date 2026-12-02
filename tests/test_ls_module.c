@@ -1,22 +1,24 @@
 #define _XOPEN_SOURCE 700
-#include "../src/cmd_ls.h" /* cmd_ls_spec. */
+#include "../src/cmd_ls.h" /* cmd_ls_spec, ls_collect_dir, ls_listing_free. */
 #include <argtable3.h>     /* struct arg_lit. */
 #include <assert.h>        /* assert. */
-#include <dirent.h>        /* DIR, struct dirent. */
-#include <errno.h>         /* errno, ENOMEM, EIO, EINTR, ENOENT. */
+#include <dirent.h>        /* DIR, struct dirent, opendir, rewinddir. */
+#include <errno.h>         /* errno, E2BIG, ENOMEM, EIO, EINTR, ENOENT. */
 #include <fcntl.h>         /* open, fcntl, O_WRONLY, O_CREAT, F_GETFD. */
 #include <signal.h>        /* sigaction, SIGPIPE. */
 #include <stdio.h>         /* tmpfile, fileno, fflush, fread, rewind, fclose,
                              fputs, puts, snprintf. */
 #include <stdlib.h>        /* mkdtemp, getenv, malloc, free. */
 #include <string.h>        /* strcmp, memcmp, memcpy, strlen, strstr. */
-#include <sys/stat.h>      /* struct stat, fstat, mode_t. */
+#include <sys/stat.h>      /* struct stat, fstat, lstat, S_ISLNK. */
 #include <unistd.h>        /* dup, dup2, close, lseek, getcwd, chdir, unlink,
-                             rmdir, ftruncate, pread, ssize_t. */
+                             rmdir, ftruncate, pread, symlink, ssize_t. */
 
 static int fault;
 static int countdown;
 static int open_dirs;
+static size_t read_calls;
+static size_t lookup_calls;
 enum {
     ARG_ALLOC = 1,
     ARRAY_ALLOC,
@@ -103,6 +105,7 @@ DIR *__wrap_opendir(const char *path)
  */
 struct dirent *__wrap_readdir(DIR *dir)
 {
+    ++read_calls;
     if (trigger(READ_ERROR))
         return NULL;
     return __real_readdir(dir);
@@ -114,6 +117,7 @@ struct dirent *__wrap_readdir(DIR *dir)
  */
 int __wrap_fstatat(int fd, const char *path, struct stat *info, int flags)
 {
+    ++lookup_calls;
     if (trigger(LOOKUP_ERROR)) {
         errno = ENOENT;
         return -1;
@@ -175,6 +179,92 @@ static void expect(FILE *file, const char *expected)
     assert(memcmp(buffer, expected, (size_t)count) == 0);
 }
 
+/* Purpose: Verify the exact scan limit and count filtered names as work.
+ * Args: none; add a hidden file and a raw-byte link to the fixture.
+ * Rets: void; assert on mismatch.
+ */
+static void test_collect_limit(void)
+{
+    int fd = open(".hidden", O_CREAT | O_WRONLY, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    const char raw_name[] = "\xff-link";
+    assert(symlink("missing", raw_name) == 0);
+    DIR *dir = opendir(".");
+    assert(dir != NULL);
+    struct ls_listing list = {0};
+    const size_t exact = 24;
+    const size_t zero = 0;
+    read_calls = lookup_calls = 0;
+    assert(ls_collect_dir(dir, false, &zero, &list) == -1);
+    assert(errno == E2BIG && list.entries == NULL && list.count == 0);
+    assert(read_calls == 1 && lookup_calls == 0);
+
+    rewinddir(dir);
+    read_calls = lookup_calls = 0;
+    assert(ls_collect_dir(dir, false, &exact, &list) == 0);
+    assert(list.count == 21 && read_calls == exact + 1 && lookup_calls == 21);
+    for (size_t i = 0; i < 20; ++i) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "entry-%02zu", i);
+        assert(strcmp(list.entries[i].name, name) == 0);
+        struct stat expected;
+        assert(lstat(name, &expected) == 0);
+        const struct stat *info = &list.entries[i].info;
+        assert(info->st_ino == expected.st_ino);
+        assert(info->st_mode == expected.st_mode);
+        assert(info->st_size == expected.st_size);
+    }
+    assert(strcmp(list.entries[20].name, raw_name) == 0);
+    assert(S_ISLNK(list.entries[20].info.st_mode));
+    assert(list.entries[20].info.st_size == 7);
+    ls_listing_free(&list);
+    assert(list.entries == NULL && list.count == 0);
+    assert(ls_collect_dir(dir, true, &zero, &list) == 0);
+    assert(list.entries == NULL && list.count == 0);
+
+    rewinddir(dir);
+    const size_t excess = exact - 1;
+    read_calls = 0;
+    assert(ls_collect_dir(dir, false, &excess, &list) == -1);
+    assert(errno == E2BIG && list.entries == NULL && list.count == 0);
+    assert(read_calls == exact);
+
+    rewinddir(dir);
+    assert(ls_collect_dir(dir, true, &exact, &list) == 0);
+    assert(list.count == exact);
+    assert(open_dirs == 1 && closedir(dir) == 0 && open_dirs == 0);
+    assert(strcmp(list.entries[0].name, ".") == 0);
+    assert(strcmp(list.entries[1].name, "..") == 0);
+    assert(strcmp(list.entries[2].name, ".hidden") == 0);
+    assert(strcmp(list.entries[23].name, raw_name) == 0);
+    ls_listing_free(&list);
+    assert(unlink(raw_name) == 0 && unlink(".hidden") == 0);
+}
+
+/* Purpose: Check that mid-scan errors leave no rows or borrowed FD changes.
+ * Args: none; the fixture has 20 visible files.
+ * Rets: void; assert on mismatch.
+ */
+static void test_collect_errors(void)
+{
+    DIR *dir = opendir(".");
+    assert(dir != NULL);
+    const size_t limit = 22;
+    const int expected[] = {ENOMEM, ENOMEM, EIO, ENOENT};
+    struct ls_listing list = {0};
+    for (int kind = ARRAY_ALLOC; kind <= LOOKUP_ERROR; ++kind) {
+        rewinddir(dir);
+        fault = kind;
+        countdown = 2;
+        assert(ls_collect_dir(dir, true, &limit, &list) == -1);
+        assert(errno == expected[kind - ARRAY_ALLOC]);
+        assert(list.entries == NULL && list.count == 0);
+        assert(fault == 0 && open_dirs == 1);
+        assert(fcntl(dirfd(dir), F_GETFD) >= 0);
+    }
+    assert(closedir(dir) == 0 && open_dirs == 0);
+}
+
 /* Purpose: Verify module reuse, resource ownership, and failure cleanup.
  * Args: none.
  * Rets: Zero after all assertions pass.
@@ -204,6 +294,8 @@ int main(void)
         int fd = open(name, O_CREAT | O_WRONLY, 0600);
         assert(fd >= 0 && close(fd) == 0);
     }
+    test_collect_limit();
+    test_collect_errors();
     FILE *input = tmpfile();
     FILE *out = tmpfile();
     FILE *err = tmpfile();

@@ -47,6 +47,30 @@ int main(void) {
     def tearDownClass(cls):
         cls.temp.cleanup()
 
+    def test_default_catalog_uses_new_immutable_version(self):
+        # Ignore the parent Make flags, including any catalog overrides.
+        result = subprocess.run(['make', '--no-print-directory', '-n', 'catalog'],
+                                cwd=ROOT, env={'PATH': os.environ['PATH']},
+                                capture_output=True, text=True, timeout=10,
+                                check=True)
+        recipe = next(line for line in result.stdout.splitlines()
+                      if line.startswith('python3 scripts/build_catalog.py '))
+        self.assertEqual(recipe.split()[2:], ['--version', '0.4.24',
+                                             '--output', 'build/catalog-0.4.24'])
+
+    def test_example_module_rebuilds_after_abi_header_change(self):
+        command = ['make', '--no-print-directory', '-n',
+                   'build/example-modules/hello.so']
+        def dry_run(*flags):
+            return subprocess.run(
+                [*command, *flags], cwd=ROOT, env={'PATH': os.environ['PATH']},
+                capture_output=True, text=True, timeout=10, check=True).stdout
+        recipe = 'scripts/build_modules.py --hello'
+        self.assertNotIn(recipe, dry_run())
+        for header in ('src/pkg_list.h', 'src/mcp_text_abi.h'):
+            with self.subTest(header=header):
+                self.assertIn(recipe, dry_run('-W', header))
+
     def test_export_abi_layout_matches_native_headers(self):
         import ctypes
         builder = importlib.import_module('build_catalog')
@@ -54,7 +78,7 @@ int main(void) {
         source.write_text('''#include "module_abi.h"
 #include <stdio.h>
 int main(void) {
- printf("%zu %zu %zu %zu %zu\\n", sizeof(aishell_host_v1),
+ printf("%zu %zu %zu %zu %zu\\n", offsetof(aishell_host_v1, pkg_list),
  sizeof(aishell_module_v1), sizeof(cmd_spec_t),
  offsetof(aishell_module_v1, commands), offsetof(cmd_spec_t, print_usage));
  return 0;

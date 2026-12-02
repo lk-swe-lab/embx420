@@ -34,12 +34,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "demo")
     parser.add_argument("--catalog", type=Path,
-                        default=ROOT / "build/catalog-0.3.1/catalog.json")
+                        help="catalog file (default: make -s catalog-path)")
     args = parser.parse_args()
     output = args.output_dir.absolute()
     output.mkdir(parents=True, exist_ok=True)
     host = ROOT / "build/aishell"
-    catalog = args.catalog.absolute()
+
     record = {"status": "FAIL", "events": []}
     lines = ["Empty host and explicit package selection"]
     fixture = None
@@ -47,6 +47,13 @@ def main():
         temporary = os.environ.get("TMPDIR", "")
         require(temporary.startswith("/") and Path(temporary).is_dir(),
                 "TMPDIR must be an existing absolute directory")
+        catalog = args.catalog
+        if catalog is None:
+            path = subprocess.check_output(
+                ["make", "--no-print-directory", "-s", "catalog-path"],
+                cwd=ROOT, text=True, timeout=10)
+            catalog = Path(path.rstrip("\n"))
+        catalog = catalog.absolute()
         require(host.is_file() and catalog.is_file(),
                 "prepare with make and make catalog")
         artifacts = [host, *sorted(p for p in catalog.parent.rglob("*")

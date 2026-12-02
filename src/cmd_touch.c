@@ -233,6 +233,26 @@ static void touch_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Describe the required, repeatable file operand.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int touch_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table, 1) == 0) {
+        struct arg_file *paths = table[PATHS];
+        paths->hdr.mincount = 1;
+        paths->hdr.maxcount = INT_MAX;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_touch_spec = {
     "touch",
     "Create empty files or update timestamps without changing contents.",
@@ -240,4 +260,4 @@ cmd_spec_t cmd_touch_spec = {
     "existing contents remain unchanged.",
     touch_run,
     touch_usage,
-    NULL};
+    touch_metadata};

@@ -1,4 +1,5 @@
 #include "pkg_json.h" /* pj_value and parser API. */
+#include <errno.h>    /* errno, EINVAL, ENOMEM. */
 #include <stdint.h>   /* uint32_t. */
 #include <stdlib.h>   /* calloc, malloc, free. */
 #include <string.h>   /* memcpy, memcmp, memchr, strcmp, strchr, strlen. */
@@ -6,6 +7,7 @@
 typedef struct {
     const unsigned char *p;
     const unsigned char *end;
+    int error;
 } parser;
 
 /* Purpose: Release a whole owned tree, including sibling nodes.
@@ -119,8 +121,10 @@ static char *string(parser *s)
         return NULL;
     /* UTF-8 output is never larger than this raw JSON string span. */
     char *out = malloc((size_t)(end - s->p) + 1);
-    if (out == NULL)
+    if (out == NULL) {
+        s->error = ENOMEM;
         return NULL;
+    }
     size_t used = 0;
     while (s->p < s->end && *s->p != '"') {
         uint32_t cp;
@@ -199,8 +203,10 @@ static pj_value *value(parser *s, unsigned int depth)
     if (s->p == s->end)
         return NULL;
     pj_value *v = calloc(1, sizeof(*v));
-    if (v == NULL)
+    if (v == NULL) {
+        s->error = ENOMEM;
         return NULL;
+    }
     unsigned char first = *s->p;
     if (first == '{' || first == '[') {
         if (depth >= 16)
@@ -308,8 +314,10 @@ static pj_value *value(parser *s, unsigned int depth)
     }
     size_t n = (size_t)(s->p - start);
     v->text = malloc(n + 1);
-    if (v->text == NULL)
+    if (v->text == NULL) {
+        s->error = ENOMEM;
         goto fail;
+    }
     memcpy(v->text, start, n);
     v->text[n] = '\0';
     return v;
@@ -320,19 +328,22 @@ fail:
 
 /* Purpose: Parse at most 256 KiB of strict JSON without trailing data.
  * Args: data is a borrowed byte span, length is its exact size.
- * Rets: Owned tree, or NULL for malformed input or allocation failure.
+ * Rets: Owned tree, or NULL with errno EINVAL or ENOMEM.
  */
 pj_value *pj_parse(const char *data, size_t length)
 {
     if (data == NULL || length == 0 || length > 262144 ||
-        memchr(data, 0, length) != NULL)
+        memchr(data, 0, length) != NULL) {
+        errno = EINVAL;
         return NULL;
+    }
     parser s = {(const unsigned char *)data,
-                (const unsigned char *)data + length};
+                (const unsigned char *)data + length, EINVAL};
     pj_value *v = value(&s, 0);
     space(&s);
-    if (s.p != s.end) {
+    if (v == NULL || s.p != s.end) {
         pj_free(v);
+        errno = s.error;
         return NULL;
     }
     return v;

@@ -259,10 +259,29 @@ static void mv_usage(FILE *out)
         fputs("mv: cannot allocate help\n", out);
     arg_freetable(table, ARG_COUNT);
 }
+/* Purpose: Export options and both required operands.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int mv_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table) == 0) {
+        ((struct arg_file *)table[SOURCE])->hdr.mincount = 1;
+        ((struct arg_file *)table[DEST])->hdr.mincount = 1;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_mv_spec = {
     "mv",
     "Move files and directories.",
     "Rename one entry; -f permits replacement, --json reports the result.",
     mv_run,
     mv_usage,
-    NULL};
+    mv_metadata};

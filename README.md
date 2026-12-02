@@ -9,7 +9,7 @@ No command code is linked into the host. Native packages are trusted code.
 ```sh
 make
 make catalog
-export AISHELL_CATALOG="$PWD/build/catalog-0.3.1/catalog.json"
+export AISHELL_CATALOG="$(make -s catalog-path)"
 ./build/aishell
 ```
 
@@ -26,7 +26,7 @@ make -C sidequests/lean-ai-shell test
 ```
 
 The separate pipe demo needs `strace`. Both demos need an absolute, existing
-`TMPDIR`. The main shell has no pipes or job control.
+`TMPDIR`. The main shell supports foreground pipelines, but not job control.
 
 [Shell guide](docs/commands/shell.md) · [Packages](docs/commands/pkg.md) ·
 [Build setup](docs/TESTING.md) · [Demo steps](demo/README.md) ·

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "pkg_fs.h"   /* Safe directory and root API. */
-#include <errno.h>    /* errno, ENOENT, EINVAL. */
+#include <errno.h>    /* errno, EEXIST, ENOENT, ENOTDIR, ELOOP, EINVAL,
+                         ENXIO, EINTR, EIO. */
 #include <stdint.h>   /* uintmax_t. */
 #include <fcntl.h>    /* openat, open, fcntl, O_*, struct flock. */
 #include <stdio.h>    /* snprintf. */
@@ -11,11 +12,13 @@
 
 /* Purpose: Open a directory component without following a symbolic link.
  * Args: parent is borrowed; create makes a missing private directory;
- *       managed requires private ownership and write permissions.
+ *       managed checks ownership and mode; status receives the outcome.
  * Rets: Owned descriptor, or -1 with errno.
  */
-int pkg_child_dir(int parent, const char *name, int create, int managed)
+int pkg_child_dir_checked(int parent, const char *name, int create, int managed,
+                          pkg_fs_status *status)
 {
+    *status = PKG_FS_FAILED;
     if (create) {
         int made = mkdirat(parent, name, 0700);
         if (made != 0 && errno != EEXIST)
@@ -25,16 +28,40 @@ int pkg_child_dir(int parent, const char *name, int create, int managed)
     }
     int fd =
         openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
-        return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 ||
-        (managed && (st.st_uid != geteuid() || (st.st_mode & 0022) != 0))) {
-        close(fd);
-        errno = EINVAL;
+    if (fd < 0) {
+        if (errno == ENOENT)
+            *status = PKG_FS_ABSENT;
+        else if (errno == ENOTDIR || errno == ELOOP)
+            *status = PKG_FS_INVALID;
         return -1;
     }
+    struct stat st;
+    int bad = 0;
+    if (fstat(fd, &st) != 0)
+        bad = errno;
+    else if (managed && (st.st_uid != geteuid() || (st.st_mode & 0022) != 0)) {
+        bad = EINVAL;
+        *status = PKG_FS_INVALID;
+    }
+    if (bad) {
+        if (close(fd) == 0)
+            errno = bad;
+        else
+            *status = PKG_FS_FAILED;
+        return -1;
+    }
+    *status = PKG_FS_OK;
     return fd;
+}
+
+/* Purpose: Open a directory component when the caller only needs a descriptor.
+ * Args: parent, name, create and managed select the directory and checks.
+ * Rets: Owned descriptor, or -1 with errno.
+ */
+int pkg_child_dir(int parent, const char *name, int create, int managed)
+{
+    pkg_fs_status status;
+    return pkg_child_dir_checked(parent, name, create, managed, &status);
 }
 
 /* Purpose: Resolve every directory path component without symlinks.
@@ -57,8 +84,10 @@ int pkg_dir_open(const char *path)
          part = strtok_r(NULL, "/", &save)) {
         int next = pkg_child_dir(fd, part, 0, 0);
         int saved = errno;
-        if (close(fd) != 0 && next >= 0) {
-            close(next);
+        if (close(fd) != 0) {
+            saved = errno;
+            if (next >= 0)
+                close(next);
             next = -1;
         }
         fd = next;
@@ -106,6 +135,15 @@ static int ancestor_of(int ancestor, int child)
     if (close(fd) != 0)
         result = -1;
     return result;
+}
+
+/* Purpose: Check that neither directory contains the other.
+ * Args: first and second borrow directory descriptors.
+ * Rets: 1 if disjoint, 0 if overlapping or an observation fails.
+ */
+int pkg_dirs_disjoint(int first, int second)
+{
+    return ancestor_of(first, second) == 0 && ancestor_of(second, first) == 0;
 }
 
 /* Purpose: Reject source/managed-root overlap before any state mutation.
@@ -161,11 +199,12 @@ int pkg_root_close(pkg_root *root)
     return status;
 }
 
-/* Purpose: Open or create managed state and take its exclusive record lock.
- * Args: root receives ownership; create permits creation of missing roots.
+/* Purpose: Open managed state and take its nonblocking exclusive record lock.
+ * Args: root receives ownership; create permits new roots; existing_only
+ *       prohibits lock creation and permission changes.
  * Rets: 0 success; 1 absent read-only root; -1 invalid, busy or I/O failure.
  */
-int pkg_root_open(pkg_root *root, int create)
+static int root_open(pkg_root *root, int create, int existing_only)
 {
     *root = (pkg_root){-1, -1, NULL};
     const char *home = getenv("HOME");
@@ -178,16 +217,18 @@ int pkg_root_open(pkg_root *root, int create)
         return -1;
     const char *parts[] = {".mysh", "pkgs"};
     for (size_t i = 0; i < 2; ++i) {
-        int next = pkg_child_dir(fd, parts[i], create, 1);
+        pkg_fs_status status;
+        int next = pkg_child_dir_checked(fd, parts[i], create, 1, &status);
         int saved = errno;
         int closed = close(fd);
+        if (closed != 0) {
+            if (next >= 0)
+                close(next);
+            return -1;
+        }
         if (next < 0) {
             errno = saved;
-            return !create && saved == ENOENT ? 1 : -1;
-        }
-        if (closed != 0) {
-            close(next);
-            return -1;
+            return !create && status == PKG_FS_ABSENT ? 1 : -1;
         }
         fd = next;
     }
@@ -199,15 +240,17 @@ int pkg_root_open(pkg_root *root, int create)
     if (root->path == NULL)
         goto fail;
     snprintf(root->path, n + 13, "%s/.mysh/pkgs", home);
-    root->lock = openat(
-        fd, ".lock",
-        O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
-    if (root->lock >= 0) {
-        if (fchmod(root->lock, 0600) != 0)
-            goto fail;
-    } else if (errno == EEXIST) {
-        root->lock =
-            openat(fd, ".lock", O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    if (existing_only) {
+        root->lock = openat(fd, ".lock", flags);
+    } else {
+        root->lock = openat(fd, ".lock", flags | O_CREAT | O_EXCL, 0600);
+        if (root->lock >= 0) {
+            if (fchmod(root->lock, 0600) != 0)
+                goto fail;
+        } else if (errno == EEXIST) {
+            root->lock = openat(fd, ".lock", flags);
+        }
     }
     struct stat st;
     if (root->lock < 0 || fstat(root->lock, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -223,12 +266,33 @@ fail:
     return -1;
 }
 
+/* Purpose: Open the legacy store, creating the lock if necessary.
+ * Args: root receives ownership; create permits new roots.
+ * Rets: 0 success; 1 absent read-only root; -1 invalid, busy or I/O failure.
+ */
+int pkg_root_open(pkg_root *root, int create)
+{
+    return root_open(root, create, 0);
+}
+
+/* Purpose: Open the store without creating or changing any file.
+ * Args: root receives ownership.
+ * Rets: 0 success; 1 absent root; -1 invalid, busy or I/O failure.
+ */
+int pkg_root_open_existing(pkg_root *root)
+{
+    return root_open(root, 0, 1);
+}
+
 /* Purpose: Open a safe relative payload parent, optionally creating it.
  * Args: dir is borrowed; path is already validated; leaf receives ownership.
- * Rets: Owned parent descriptor, or -1.
+ *       status receives the outcome.
+ * Rets: Owned parent descriptor, or -1 with errno.
  */
-int pkg_parent_open(int dir, const char *path, int create, char **leaf)
+static int parent_open_checked(int dir, const char *path, int create,
+                               char **leaf, pkg_fs_status *status)
 {
+    *status = PKG_FS_FAILED;
     *leaf = NULL;
     char *copy = strdup(path);
     if (copy == NULL)
@@ -240,11 +304,14 @@ int pkg_parent_open(int dir, const char *path, int create, char **leaf)
         char *save = NULL;
         for (char *p = strtok_r(copy, "/", &save); p && fd >= 0;
              p = strtok_r(NULL, "/", &save)) {
-            int next = pkg_child_dir(fd, p, create, create);
+            int next = pkg_child_dir_checked(fd, p, create, create, status);
             int saved = errno;
-            if (close(fd) != 0 && next >= 0) {
-                close(next);
+            if (close(fd) != 0) {
+                saved = errno;
+                if (next >= 0)
+                    close(next);
                 next = -1;
+                *status = PKG_FS_FAILED;
             }
             fd = next;
             errno = saved;
@@ -253,12 +320,27 @@ int pkg_parent_open(int dir, const char *path, int create, char **leaf)
     if (fd >= 0) {
         *leaf = strdup(last == NULL ? copy : last + 1);
         if (*leaf == NULL) {
+            int saved = errno;
             close(fd);
+            errno = saved;
             fd = -1;
+            *status = PKG_FS_FAILED;
         }
     }
+    if (fd >= 0)
+        *status = PKG_FS_OK;
     free(copy);
     return fd;
+}
+
+/* Purpose: Open a safe relative payload parent for existing store callers.
+ * Args: dir and path select the parent; create permits it; leaf is owned out.
+ * Rets: Owned descriptor, or -1 with errno.
+ */
+int pkg_parent_open(int dir, const char *path, int create, char **leaf)
+{
+    pkg_fs_status status;
+    return parent_open_checked(dir, path, create, leaf, &status);
 }
 
 /* Purpose: Compare file observations including change timestamps.
@@ -275,33 +357,86 @@ int pkg_same_file(const struct stat *a, const struct stat *b)
            a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+/* Purpose: Reserve work before performing it; remember any exhausted limit.
+ * Args: budget owns the counter at left; amount is the proposed charge.
+ * Rets: 0 charged, -1 limit reached.
+ */
+int pkg_scan_take(pkg_scan_budget *budget, size_t *left, uintmax_t amount)
+{
+    if (amount > *left) {
+        budget->limited = 1;
+        return -1;
+    }
+    *left -= (size_t)amount;
+    return 0;
+}
+
+/* Purpose: Read with a call-wide retry allowance on interrupted reads.
+ * Args: fd, data and size go to read; budget is optional.
+ * Rets: Bytes read, 0 at EOF or -1 on error or exhaustion.
+ */
+static ssize_t read_retry(int fd, void *data, size_t size,
+                          pkg_scan_budget *budget)
+{
+    for (;;) {
+        ssize_t n = read(fd, data, size);
+        if (n >= 0 || errno != EINTR)
+            return n;
+        if (budget && pkg_scan_take(budget, &budget->read_retries, 1) != 0)
+            return -1;
+    }
+}
+
 /* Purpose: Read a bounded single-link regular file with no-follow traversal.
- * Args: dir/path select input; limit bounds bytes; length/info receive results.
+ * Args: dir/path select input; limit bounds bytes; length/info receive results;
+ *       status receives the outcome; budget is optional and shared.
  * Rets: Owned bytes with extra NUL terminator, or NULL with errno.
  */
-char *pkg_read_file(int dir, const char *path, size_t limit, size_t *length,
-                    struct stat *info)
+char *pkg_read_file_checked(int dir, const char *path, size_t limit,
+                            size_t *length, struct stat *info,
+                            pkg_fs_status *status, pkg_scan_budget *budget)
 {
     char *leaf;
-    int parent = pkg_parent_open(dir, path, 0, &leaf);
+    int parent = parent_open_checked(dir, path, 0, &leaf, status);
     if (parent < 0)
         return NULL;
     int fd =
         openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     int saved = errno;
+    *status = PKG_FS_FAILED;
+    if (fd < 0) {
+        struct stat st;
+        if (saved == ENOENT)
+            *status = PKG_FS_ABSENT;
+        else if (saved == ELOOP)
+            *status = PKG_FS_INVALID;
+        /* Linux may reject a socket before an fd exists. Check its type. */
+        else if (saved == ENXIO &&
+                 fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                 !S_ISREG(st.st_mode))
+            *status = PKG_FS_INVALID;
+    }
     free(leaf);
-    if (close(parent) != 0 && fd >= 0) {
-        close(fd);
+    if (close(parent) != 0) {
+        saved = errno;
+        if (fd >= 0)
+            close(fd);
         fd = -1;
+        *status = PKG_FS_FAILED;
     }
     errno = saved;
     if (fd < 0)
         return NULL;
     struct stat before, after;
     char *data = NULL;
-    if (fstat(fd, &before) != 0 || !S_ISREG(before.st_mode) ||
-        before.st_nlink != 1 || before.st_size < 0 ||
-        (uintmax_t)before.st_size > limit) {
+    if (fstat(fd, &before) != 0)
+        goto done;
+    if (budget && S_ISREG(before.st_mode) && before.st_size >= 0 &&
+        pkg_scan_take(budget, &budget->bytes, (uintmax_t)before.st_size + 1))
+        goto done;
+    if (!S_ISREG(before.st_mode) || before.st_nlink != 1 ||
+        before.st_size < 0 || (uintmax_t)before.st_size > limit) {
+        *status = PKG_FS_INVALID;
         errno = EINVAL;
         goto done;
     }
@@ -311,35 +446,52 @@ char *pkg_read_file(int dir, const char *path, size_t limit, size_t *length,
         goto done;
     size_t used = 0;
     while (used < size) {
-        ssize_t n = read(fd, data + used, size - used);
-        if (n < 0 && errno == EINTR)
-            continue;
+        ssize_t n = read_retry(fd, data + used, size - used, budget);
+        if (n == 0)
+            errno = EIO;
         if (n <= 0)
             goto fail;
         used += (size_t)n;
     }
     char extra;
-    ssize_t n;
-    do {
-        n = read(fd, &extra, 1);
-    } while (n < 0 && errno == EINTR);
-    if (n != 0 || fstat(fd, &after) != 0 || !pkg_same_file(&before, &after))
+    ssize_t n = read_retry(fd, &extra, 1, budget);
+    if (n < 0 || fstat(fd, &after) != 0)
         goto fail;
+    if (n != 0 || !pkg_same_file(&before, &after)) {
+        errno = EIO;
+        goto fail;
+    }
     data[size] = '\0';
     *length = size;
     if (info != NULL)
         *info = before;
+    *status = PKG_FS_OK;
     goto done;
 fail:
     free(data);
     data = NULL;
-    errno = EINVAL;
 done:
+    saved = errno;
     if (close(fd) != 0) {
+        saved = errno;
         free(data);
         data = NULL;
+        *status = PKG_FS_FAILED;
     }
+    if (data == NULL)
+        errno = saved;
     return data;
+}
+
+/* Purpose: Read a bounded file when the caller only needs bytes or failure.
+ * Args: dir/path select input; limit bounds bytes; length/info receive results.
+ * Rets: Owned NUL-terminated bytes, or NULL with errno.
+ */
+char *pkg_read_file(int dir, const char *path, size_t limit, size_t *length,
+                    struct stat *info)
+{
+    pkg_fs_status status;
+    return pkg_read_file_checked(dir, path, limit, length, info, &status, NULL);
 }
 
 /* Purpose: Create one staged file exclusively with normalized permissions.

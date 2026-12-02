@@ -4,4 +4,6 @@
  * Args: argc and argv describe the invocation.
  * Rets: The command exit status.
  */
-int main(int argc, char **argv) { return cmd_hello_spec.run(argc, argv); }
+int main(int argc, char **argv) {
+    return cmd_hello_spec.run(argc, argv);
+}

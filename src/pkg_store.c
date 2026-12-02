@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "pkg_store.h"  /* Store API and snapshot ownership. */
 #include "pkg_fs.h"     /* No-follow file access and root lock. */
+#include "pkg_record.h" /* Record validation status. */
 #include "pkg_schema.h" /* Schema and inventory validation. */
 #include "registry.h"   /* find_command. */
 #include <dirent.h>     /* fdopendir, readdir, closedir. */
@@ -91,28 +92,42 @@ static int necessary(const pj_value *files, const char *path)
     return 0;
 }
 
+/* Purpose: Map an unsuccessful filesystem outcome to a record outcome.
+ * Args: status is absent, invalid or failed.
+ * Rets: Invalid record data or operational failure.
+ */
+static pkg_record_status record_path_status(pkg_fs_status status)
+{
+    return status == PKG_FS_FAILED ? PKG_RECORD_FAILED : PKG_RECORD_INVALID;
+}
+
 /* Purpose: Validate the exact present namespace without following links.
  * Args: fd borrows the directory; prefix is relative; files is authoritative;
- *       managed checks installed directory ownership and permissions.
- * Rets: 0 valid, -1 unsafe, unlisted or I/O error.
+ *       managed checks ownership and permissions; budget is optional.
+ * Rets: Valid, invalid or operational failure.
  */
-static int inventory_walk(int fd, const char *prefix, const pj_value *files,
-                          int managed)
+static pkg_record_status inventory_walk(int fd, const char *prefix,
+                                        const pj_value *files, int managed,
+                                        pkg_scan_budget *budget)
 {
     int copy = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     DIR *dir = copy < 0 ? NULL : fdopendir(copy);
     if (dir == NULL) {
         if (copy >= 0)
             close(copy);
-        return -1;
+        return PKG_RECORD_FAILED;
     }
-    int result = 0;
+    pkg_record_status result = PKG_RECORD_OK;
     for (;;) {
         errno = 0;
         struct dirent *e = readdir(dir);
         if (e == NULL) {
             if (errno != 0)
-                result = -1;
+                result = PKG_RECORD_FAILED;
+            break;
+        }
+        if (budget && pkg_scan_take(budget, &budget->nested_entries, 1)) {
+            result = PKG_RECORD_FAILED;
             break;
         }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
@@ -121,58 +136,66 @@ static int inventory_walk(int fd, const char *prefix, const pj_value *files,
         int n = snprintf(path, sizeof(path), "%s%s%s", prefix,
                          *prefix ? "/" : "", e->d_name);
         if (n < 0 || (size_t)n >= sizeof(path)) {
-            result = -1;
+            result = PKG_RECORD_INVALID;
             break;
         }
         struct stat st;
         if (fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            result = -1;
+            result = errno == ENOENT ? PKG_RECORD_INVALID : PKG_RECORD_FAILED;
             break;
         }
         if (S_ISDIR(st.st_mode)) {
             if (!necessary(files, path)) {
-                result = -1;
+                result = PKG_RECORD_INVALID;
                 break;
             }
-            int child = pkg_child_dir(fd, e->d_name, 0, managed);
+            pkg_fs_status status;
+            int child = pkg_child_dir_checked(fd, e->d_name, 0, managed,
+                                              &status);
             if (child < 0) {
-                result = -1;
+                result = record_path_status(status);
                 break;
             }
-            result = inventory_walk(child, path, files, managed);
+            result = inventory_walk(child, path, files, managed, budget);
             if (close(child) != 0)
-                result = -1;
+                result = PKG_RECORD_FAILED;
             if (result != 0)
                 break;
         } else if (!S_ISREG(st.st_mode) || st.st_nlink != 1 ||
                    (strcmp(path, "pkg.json") != 0 &&
                     !pkg_array_has(files, path))) {
-            result = -1;
+            result = PKG_RECORD_INVALID;
             break;
         }
     }
     if (closedir(dir) != 0)
-        result = -1;
+        result = PKG_RECORD_FAILED;
     return result;
 }
 
 /* Purpose: Read and validate one record, payload and metadata.
  * Args: fd borrows the package directory; r receives ownership;
- *       relaxed permits only missing payload; managed checks installed dirs.
- * Rets: 0 success, -1 invalid data or I/O failure.
+ *       relaxed permits missing payload; managed checks installed dirs;
+ *       budget is optional and shared across file reads and inventory.
+ * Rets: Valid, invalid or operational failure.
  */
-int record_read(int fd, pkg_record *r, int relaxed, int managed)
+pkg_record_status record_read_budget(int fd, pkg_record *r, int relaxed,
+                                     int managed, pkg_scan_budget *budget)
 {
     r->file_info = calloc(65, sizeof(*r->file_info));
     if (r->file_info == NULL)
-        return -1;
-    r->raw_manifest =
-        pkg_read_file(fd, "pkg.json", 65536, &r->raw_length, &r->file_info[0]);
+        return PKG_RECORD_FAILED;
+    pkg_fs_status status;
+    r->raw_manifest = pkg_read_file_checked(fd, "pkg.json", 65536,
+                                            &r->raw_length, &r->file_info[0],
+                                            &status, budget);
     if (r->raw_manifest == NULL)
-        return -1;
+        return record_path_status(status);
     r->manifest = pj_parse(r->raw_manifest, r->raw_length);
+    if (r->manifest == NULL && errno == ENOMEM)
+        return PKG_RECORD_FAILED;
     if (!pkg_manifest_valid(r->manifest))
-        return -1;
+        return PKG_RECORD_INVALID;
     r->name = (char *)pkg_text(r->manifest, "name");
     r->version = (char *)pkg_text(r->manifest, "version");
     r->description = (char *)pkg_text(r->manifest, "description");
@@ -181,30 +204,46 @@ int record_read(int fd, pkg_record *r, int relaxed, int managed)
     for (const pj_value *p = files->child; p; p = p->next, ++index) {
         size_t length;
         int meta = strcmp(p->text, "metadata/commands.json") == 0;
-        char *data = pkg_read_file(fd, p->text, meta ? 262144 : 16777216,
-                                   &length, &r->file_info[index]);
+        char *data = pkg_read_file_checked(fd, p->text,
+                                           meta ? 262144 : 16777216, &length,
+                                           &r->file_info[index], &status,
+                                           budget);
         if (data == NULL) {
-            if (relaxed && errno == ENOENT)
+            if (relaxed && status == PKG_FS_ABSENT)
                 continue;
-            return -1;
+            return record_path_status(status);
         }
         if (length > 67108864 - total ||
             (executable(r, p->text) &&
              (r->file_info[index].st_mode & 0111) == 0)) {
             free(data);
-            return -1;
+            return PKG_RECORD_INVALID;
         }
         total += length;
         if (meta) {
             r->metadata = pj_parse(data, length);
+            if (r->metadata == NULL && errno == ENOMEM) {
+                free(data);
+                return PKG_RECORD_FAILED;
+            }
             if (!pkg_metadata_valid(r->metadata, r->manifest)) {
                 free(data);
-                return -1;
+                return PKG_RECORD_INVALID;
             }
         }
         free(data);
     }
-    return inventory_walk(fd, "", files, managed);
+    return inventory_walk(fd, "", files, managed, budget);
+}
+
+/* Purpose: Read a record with the legacy per-record limits only.
+ * Args: fd is borrowed; r receives ownership; relaxed and managed select
+ *       validation rules.
+ * Rets: Valid, invalid or operational failure.
+ */
+pkg_record_status record_read(int fd, pkg_record *r, int relaxed, int managed)
+{
+    return record_read_budget(fd, r, relaxed, managed, NULL);
 }
 
 /* Purpose: Reject builtin/control and package-to-package collisions.
@@ -479,7 +518,7 @@ int stage_copy(int source, int stage, const pkg_record *r)
                      : -1;
     free(data);
     if (status == 0)
-        status = inventory_walk(source, "", files, 0);
+        status = inventory_walk(source, "", files, 0, NULL);
     return status;
 }
 

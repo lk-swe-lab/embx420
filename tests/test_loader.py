@@ -43,6 +43,39 @@ class Loader(SharedPackages):
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.cli('hello').stdout, b'Hello, world!\n')
 
+    def test_install_selects_release_with_long_final_path(self):
+        home = self.home
+        while 4040 - len(os.fsencode(home)) > 201:
+            home /= 'd' * 199
+            home.mkdir(mode=0o700)
+        home /= 'd' * (4039 - len(os.fsencode(home)))
+        home.mkdir(mode=0o700)
+        self.env['HOME'] = str(home)
+
+        source = self.base / 'long-name-package'
+        shutil.copytree(PACKAGE, source)
+        name = 'p' * 63
+        for path, key in [('pkg.json', 'name'),
+                          ('metadata/commands.json', 'package')]:
+            file = source / path
+            data = json.loads(file.read_bytes())
+            data[key] = name
+            file.write_text(json.dumps(data))
+
+        root = home / '.mysh/pkgs'
+        leaf = name + '-0.2.0'
+        self.assertGreaterEqual(len(os.fsencode(root / leaf)), 4096)
+        result = self.cli('pkg', 'install', str(source))
+        self.assertEqual(result.stdout, f'Installed {name} 0.2.0\n'.encode())
+        self.assertIn(leaf, os.listdir(root))
+        fd = os.open(root / '.active', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with os.fdopen(os.open(name, os.O_RDONLY, dir_fd=fd),
+                           'rb') as selected:
+                self.assertEqual(selected.read(), b'0.2.0')
+        finally:
+            os.close(fd)
+
     def test_executable_only_package_is_explicitly_rejected(self):
         legacy = ROOT / 'build/legacy-packages/hello-0.1.0'
         result = self.cli('pkg', 'install', str(legacy), status=1)
@@ -125,8 +158,15 @@ class Loader(SharedPackages):
         for module in [*sorted((ROOT / 'build/modules').glob('*.so')),
                        ROOT / 'build/example-modules/hello.so']:
             exported = subprocess.check_output(['nm', '-D', '--defined-only', module], text=True)
+            expected = ['aishell_module_entry_v1']
+            if module.name == 'cat.so':
+                expected.insert(0, 'aishell_execution_entry_v1')
+            if module.name == 'ls.so':
+                expected.insert(0, 'aishell_list_files_entry_v1')
+            if module == ROOT / 'build/example-modules/hello.so':
+                expected.append('aishell_text_tool_entry_v1')
             self.assertEqual([line.split()[-1] for line in exported.splitlines()],
-                             ['aishell_module_entry_v1'], module)
+                             expected, module)
             undefined = subprocess.check_output(['nm', '-D', '--undefined-only', module], text=True)
             for forbidden in ('find_command', 'register_command', 'pthread', 'dlclose'):
                 self.assertNotIn(forbidden, undefined, module)

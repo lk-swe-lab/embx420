@@ -7,6 +7,7 @@ build/
 scripts/*
 !scripts/build_modules.py
 !scripts/build_catalog.py
+!scripts/mcp_relay.py
 !scripts/build_host_release.py
 !scripts/bootstrap_dependencies.py
 .tmp/

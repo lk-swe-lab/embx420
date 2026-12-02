@@ -398,16 +398,37 @@ done:
     return 0;
 }
 
+/* Purpose: Load every catalog package in its listed order.
+ * Args: none.
+ * Rets: 0 loaded, 1 at the first failure. Earlier loads remain available.
+ */
+static int load_all(void)
+{
+    const pj_value *packages = pj_get(catalog, "packages");
+    for (const pj_value *p = packages ? packages->child : NULL; p;
+         p = p->next) {
+        const char *name = pkg_text(p, "name");
+        if (host_catalog_load(name)) {
+            fprintf(stderr, "aishell: load all stopped at %s\n", name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Purpose: Print host-only help. Args: none. Rets: stream status. */
 int host_catalog_help(void)
 {
     puts("Usage: aishell [--catalog FILE] [--load NAME]... [COMMAND [ARG]...]\n"
          "       aishell --available-json | --loaded-json | --help\n"
          "Controls: :available [--json], :loaded [--json], :load NAME, :quit\n"
+         "Use :load all to load every catalog package in order.\n"
+         "On failure, loading stops; earlier loads remain available.\n"
          "The host starts empty. Loads affect this session only.\n"
          "Catalogue listing reads data only.\n"
          "Local native modules are trusted.\n"
-         "No external commands or PATH fallback are supported.");
+         "Use --external NAME=/absolute/path for a trusted executable.\n"
+         "Repeat --external for more names. No PATH fallback is used.");
     return fflush(stdout) || ferror(stdout) ? 1 : 0;
 }
 
@@ -420,8 +441,11 @@ int host_catalog_control(int argc, char **argv, int *stop, int previous)
         *stop = 1;
         return previous;
     }
-    if (!strcmp(argv[0], ":load") && argc == 2)
+    if (!strcmp(argv[0], ":load") && argc == 2) {
+        if (!strcmp(argv[1], "all"))
+            return load_all();
         return host_catalog_load(argv[1]);
+    }
     if ((!strcmp(argv[0], ":available") || !strcmp(argv[0], ":loaded")) &&
         (argc == 1 || (argc == 2 && !strcmp(argv[1], "--json"))))
         return host_catalog_list(!strcmp(argv[0], ":loaded"), argc == 2);

@@ -14,21 +14,23 @@ pkg remove [--] NAME
 
 ## Example and lifecycle
 
-Prepare `make catalog`, set `AISHELL_CATALOG` as shown in [host use](../HOST.md),
-then start `./build/aishell`.
-Within that **same running shell**, enter:
+Build and set `AISHELL_CATALOG` as shown in [host use](../HOST.md). Run
+`./build/aishell --available-json` to find the `hello` entry. Below, replace
+`DIRECTORY` with the absolute bundle path (the catalog file's directory plus
+the entry's `path`), and `VERSION` with the entry's `version`.
+Start `./build/aishell` and enter these lines in that **same running shell**:
 
 ```text
 :load pkg
 hello
-pkg install build/catalog-0.3.1/hello-0.3.1
+pkg install DIRECTORY
 hello --name learner
 :load help
 help hello
 help --json
 pkg remove hello
 hello
-pkg use hello 0.3.1
+pkg use hello VERSION
 hello --name restored
 :quit
 ```
@@ -36,7 +38,7 @@ hello --name restored
 The first and post-removal hello are unknown (127). Install publishes the new
 command without rebuilding/restarting. Remove hides it, but keeps immutable
 versions. Use reactivates that retained same version. For isolated HOME and
-actual captured output, use the [demo](../../demo/PACKAGING.md).
+actual captured output, use the [catalog demo](../../demo/README.md).
 
 - `packages/hello-so/pkg.json` owns identity/version/inventory; schema 2 bundles
   contain `lib/COMMAND.so`, generated docs and `metadata/commands.json`.
