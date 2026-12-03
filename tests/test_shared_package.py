@@ -77,8 +77,9 @@ class SharedPackages(unittest.TestCase):
 
     def test_generated_module_package_matches_authoritative_spec(self):
         manifest = json.loads((PACKAGE / 'pkg.json').read_bytes())
-        self.assertEqual(manifest, json.loads(
-            (ROOT / 'packages/hello-so/pkg.json').read_bytes()))
+        recipe = json.loads((ROOT / 'packages/hello-so/pkg.json').read_bytes())
+        for field in ('schema_version', 'name', 'version', 'dependencies'):
+            self.assertEqual(manifest[field], recipe[field])
         self.assertEqual(manifest['schema_version'], 2)
         self.assertEqual(sorted(str(p.relative_to(PACKAGE))
                                 for p in PACKAGE.rglob('*') if p.is_file()),
@@ -87,6 +88,8 @@ class SharedPackages(unittest.TestCase):
                          (ROOT / 'build/example-modules/hello.so').read_bytes())
         metadata = json.loads((PACKAGE / 'metadata/commands.json').read_bytes())
         command = json.loads(subprocess.check_output([ROOT / 'build/export-hello']))
+        self.assertEqual(manifest['description'], command['summary'])
+        self.assertEqual(manifest['commands'], [command['name']])
         self.assertEqual(metadata['commands'], [command])
         page = (PACKAGE / 'docs/hello.md').read_text()
         for text in (command['name'], command['summary'], command['usage'], '--name'):

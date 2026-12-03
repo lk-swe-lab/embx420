@@ -56,7 +56,8 @@ class PackageBuild(unittest.TestCase):
         self.source = Path(self.temporary.name) / 'source'
         self.source.mkdir()
         self.output = Path(self.temporary.name) / 'output'
-        self.manifest = json.loads((ROOT / 'packages/hello/pkg.json').read_bytes())
+        self.manifest = json.loads(
+            (ROOT / 'build/legacy-packages/hello-0.1.0/pkg.json').read_bytes())
         (self.source / 'pkg.json').write_text(json.dumps(self.manifest))
 
     def assert_rejected(self, result):
@@ -93,6 +94,47 @@ class PackageBuild(unittest.TestCase):
             with self.subTest(content=content[:50]):
                 (self.source / 'pkg.json').write_bytes(content)
                 self.assert_rejected(self.run_fixture())
+
+    def test_full_manifest_bytes_survive_immutable_rebuild(self):
+        # Valid input with a different key order, layout, and description.
+        manifest = dict(self.manifest, description='A custom package description.')
+        raw = ('  ' + json.dumps(manifest, sort_keys=True) + '\n\n').encode()
+        source = self.source / 'pkg.json'
+        source.write_bytes(raw)
+        result = self.run_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = self.output / 'hello-0.1.0'
+        # Emulate an existing artifact that already holds the supplied bytes.
+        (bundle / 'pkg.json').write_bytes(raw)
+        before = self.preserved_entry(bundle / 'pkg.json')
+        result = self.run_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.preserved_entry(bundle / 'pkg.json'), before)
+        self.assertEqual(source.read_bytes(), raw)
+        shutil.rmtree(self.output)
+        result = self.run_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((bundle / 'pkg.json').read_bytes(), raw)
+
+    def test_recipe_generates_description_and_inventory_from_exporter(self):
+        command = json.loads(subprocess.check_output([ROOT / 'build/export-hello']))
+        recipe = dict(schema_version=1, name='example', version='1.2.3',
+                      files=[], dependencies=[])
+        result = self.run_fixture(recipe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = self.output / 'example-1.2.3'
+        manifest = json.loads((bundle / 'pkg.json').read_bytes())
+        self.assertEqual(manifest['description'], command['summary'])
+        self.assertEqual(manifest['commands'], [command['name']])
+        self.assertEqual(manifest['docs'], ['docs/hello.md'])
+        self.assertEqual(manifest['files'], ['bin/hello', 'docs/hello.md',
+                                             'metadata/commands.json'])
+        metadata = json.loads((bundle / 'metadata/commands.json').read_bytes())
+        self.assertEqual(metadata['commands'], [command])
+        docs = (bundle / 'docs/hello.md').read_text()
+        for text in (command['summary'], command['usage'], command['long_help']):
+            self.assertIn(text, docs)
+        self.assertEqual(json.loads((self.source / 'pkg.json').read_bytes()), recipe)
 
     def test_support_inventory_and_limits(self):
         manifest = dict(self.manifest, files=sorted(
@@ -481,8 +523,6 @@ class PackageBuild(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         package = ROOT / 'build/legacy-packages/hello-0.1.0'
         manifest = json.loads((package / 'pkg.json').read_bytes())
-        self.assertEqual((package / 'pkg.json').read_bytes(),
-                         (ROOT / 'packages/hello/pkg.json').read_bytes())
         self.assertEqual(manifest['name'], 'hello')
         self.assertEqual(manifest['version'], '0.1.0')
         self.assertEqual(manifest['commands'], ['hello'])
@@ -502,6 +542,8 @@ class PackageBuild(unittest.TestCase):
         self.assertEqual(metadata['package'], 'hello')
         self.assertEqual(metadata['version'], '0.1.0')
         command, = metadata['commands']
+        self.assertEqual(manifest['description'], command['summary'])
+        self.assertEqual(manifest['commands'], [command['name']])
         self.assertEqual(command, {
             'name': 'hello', 'summary': 'Print a greeting.',
             'long_help': 'Print a greeting. Default name: world.',

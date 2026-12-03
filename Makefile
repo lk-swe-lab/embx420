@@ -119,9 +119,9 @@ CATALOG_VERSION ?= 0.4.26
 CATALOG_OUTPUT ?= build/catalog-$(CATALOG_VERSION)
 CATALOG_FILE = $(abspath $(CATALOG_OUTPUT))/catalog.json
 
-build/modules/.stamp: $(wildcard src/*.c src/*.h) scripts/build_modules.py scripts/build_package.py Makefile | build
+# The source directory changes when a wildcard member is added or removed.
+build/modules/.stamp: src $(wildcard src/*.c src/*.h) scripts/build_modules.py scripts/build_package.py Makefile | build
 	CC='$(CC)' CPPFLAGS='$(CPPFLAGS)' CFLAGS='$(CFLAGS)' LDFLAGS='$(LDFLAGS)' ARGTABLE3_CPPFLAGS='$(ARGTABLE3_CPPFLAGS)' ARGTABLE3_LDLIBS='$(ARGTABLE3_LDLIBS)' python3 scripts/build_modules.py
-	touch $@
 
 HOST_SELECTION_SOURCES = src/host_pkg_selection.c src/pkg_selection_core.c \
                          src/pkg_native.c $(HELP_EXPORT_SRC)

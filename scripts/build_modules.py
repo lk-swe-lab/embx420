@@ -84,6 +84,10 @@ def main():
                    *libs, *extra_libs, '-o', str(args.output / (name + '.so'))]
         print(' '.join(command), flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
+    if not args.hello and not args.catalog_only:
+        # Record compiler products for the catalog builder, not command metadata.
+        (args.output / '.stamp').write_text(''.join(
+            filename + '\n' for filename in sorted(expected)), encoding='ascii')
 
 
 if __name__ == '__main__':

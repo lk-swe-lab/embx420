@@ -29,8 +29,17 @@ directories needed for those files. Validation rejects symbolic links,
 hard-linked files, special files, missing files, and extra entries.
 Only load or install trusted native code. Validation is not a sandbox.
 
-See the [schema-2 hello manifest](../packages/hello-so/pkg.json) for a complete
-field example. `make catalog` generates schema-3 manifests with the same fields.
+`make package-hello` generates a complete schema-2 manifest. The
+[hello build recipe](../packages/hello-so/pkg.json) supplies the package name,
+version, schema, dependencies, and any support files. The builder gets the
+description and command inventory from the compiled command export. It also
+generates the command payload paths, metadata, and Markdown. Do not install
+the source recipe as a manifest.
+
+`make catalog` generates schema-3 manifests with the same fields. The catalog
+builder uses the compiled module descriptors for command names, summaries,
+and help. It does not read C source; the module build records its input
+library filenames separately.
 
 ## Package manifest, command metadata, and catalog
 

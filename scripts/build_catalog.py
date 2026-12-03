@@ -12,8 +12,7 @@ import stat
 import sys
 import tempfile
 
-from build_modules import CATALOG_ONLY, specifications
-from build_package import (command_name_valid, no_links, path_valid,
+from build_package import (command_name_valid, no_links, ordered_list, path_valid,
                            public_text, publish_directory, regular_read, require)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +54,7 @@ def command_check(command):
     require(not command['usage'].endswith('\n'), 'terminal LF in usage')
 
 
-def read_command(path, name):
+def read_command(path, expected_name=None):
     """Run one trusted module's real callback with a libc FILE stream."""
     no_links(path)
     library = C.CDLL(str(path.absolute()), mode=0)
@@ -64,16 +63,18 @@ def read_command(path, name):
     entry.restype = C.POINTER(Module)
     host = Host(size=C.sizeof(Host), version=1)
     pointer = entry(C.byref(host))
-    require(bool(pointer), 'module rejected export host: ' + name)
+    require(bool(pointer), 'module rejected export host: ' + str(path))
     module = pointer.contents
     require(module.size >= C.sizeof(Module) and module.version == 1 and
             module.spec_size == C.sizeof(Command) and module.command_count == 1
             and bool(module.commands) and bool(module.commands[0]),
-            'module ABI mismatch: ' + name)
+            'module ABI mismatch: ' + str(path))
     spec = module.commands[0].contents
-    require(spec.name is not None and spec.name.decode('utf-8') == name and
+    name = (spec.name or b'').decode('utf-8')
+    require(command_name_valid(name), 'unsafe module command name: ' + str(path))
+    require((expected_name is None or name == expected_name) and
             spec.summary is not None and spec.print_usage,
-            'module command mismatch: ' + name)
+            'module command mismatch: ' + str(path))
     libc = C.CDLL(None, use_errno=True)
     libc.open_memstream.argtypes = [C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)]
     libc.open_memstream.restype = C.c_void_p
@@ -118,39 +119,50 @@ def markdown(command):
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
 
+def module_inputs():
+    """Validate the exact compiler output inventory before loading any module."""
+    receipt = ROOT / 'build/modules/.stamp'
+    products = regular_read(receipt, 16384).decode('ascii').splitlines()
+    ordered_list(products, 256, lambda name: path_valid(name) and
+                 '/' not in name and name.endswith('.so'), nonempty=True)
+    inventories = (
+        ('modules', set(products), {'.stamp'}),
+        ('example-modules', {'hello.so'}, set()),
+        ('catalog-modules', {'echo.so'}, set()),
+    )
+    # Match the host catalog's package limit before reading or loading DSOs.
+    require(sum(len(expected) for _, expected, _ in inventories) <= 64,
+            'too many catalog packages (limit 64)')
+    binaries = {}
+    for folder, expected, auxiliary in inventories:
+        directory = ROOT / 'build' / folder
+        no_links(directory)
+        for path in sorted(directory.iterdir()):
+            require(path.name in expected | auxiliary,
+                    'unlisted module input: ' + str(path))
+        for name in sorted(expected):
+            path = directory / name
+            binaries[path] = regular_read(path, 16777216)
+    return binaries
+
+
 def payload(version):
     """Read and validate every source before publication."""
     require(isinstance(version, str) and re.fullmatch(
         r'(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})',
         version) and all(int(p) <= 65535 for p in version.split('.')),
         'invalid version')
-    specs = list(specifications(include_catalog_only=True))
-    names = [name for _, _, name in specs]
-    require(len(names) == len(set(names)) and 'hello' in names,
-            'duplicate or missing command specifications')
-    require(all(command_name_valid(name) and path_valid(name + '-' + version)
-                for name in names), 'unsafe command or package filename')
-    paths = {}
-    # The build stamp is not package content.
-    for folder, group in (
-            ('modules', set(names) - CATALOG_ONLY - {'hello'}),
-            ('example-modules', {'hello'}),
-            ('catalog-modules', CATALOG_ONLY)):
-        directory = ROOT / 'build' / folder
-        expected = {name + '.so' for name in group}
-        no_links(directory)
-        for path in directory.iterdir():
-            require(path.name in expected | {'.stamp'},
-                    'unlisted module input: ' + str(path))
-            regular_read(path, 16777216)
-        paths.update({name: directory / (name + '.so') for name in group})
-    # Validate all input files before executing any native code.
-    binaries = {name: regular_read(path, 16777216) for name, path in paths.items()}
-    files, packages = {}, []
-    for name in sorted(names):
-        command = read_command(paths[name], name)
-        require(regular_read(paths[name], 16777216) == binaries[name],
+    commands = {}
+    for path, binary_data in module_inputs().items():
+        command = read_command(path)
+        name = command['name']
+        require(name not in commands, 'duplicate module command: ' + name)
+        require(path_valid(name + '-' + version), 'unsafe package filename: ' + name)
+        require(regular_read(path, 16777216) == binary_data,
                 'module changed during export: ' + name)
+        commands[name] = command, binary_data
+    files, packages = {}, []
+    for name, (command, binary_data) in sorted(commands.items()):
         leaf = name + '-' + version
         docs = 'docs/' + name + '.md'
         binary = 'lib/' + name + '.so'
@@ -161,7 +173,7 @@ def payload(version):
         metadata = dict(schema_version=2, package=name, version=version,
                         commands=[command])
         contents = {'pkg.json': json_bytes(manifest), docs: markdown(command),
-                    binary: binaries[name], 'metadata/commands.json': json_bytes(metadata)}
+                    binary: binary_data, 'metadata/commands.json': json_bytes(metadata)}
         require(len(contents['metadata/commands.json']) <= 262144 and
                 sum(map(len, contents.values())) <= 67108864, 'payload byte limit exceeded')
         files.update({leaf + '/' + path: data for path, data in contents.items()})

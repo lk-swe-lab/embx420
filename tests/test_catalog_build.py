@@ -153,6 +153,98 @@ int main(void) {
             relative = Path('build') / directory
             shutil.copytree(ROOT / relative, root / relative)
 
+    def compile_example_descriptor(self, root, name):
+        source = self.scratch / 'descriptor.c'
+        source.write_text(r'''#include "module_abi.h"
+static int run(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+static void usage(FILE *out) { fputs("Usage: descriptor-check [TEXT]\n", out); }
+static const cmd_spec_t spec = {
+ .name=NAME, .summary="Descriptor summary.", .long_help="Descriptor details.",
+ .run=run, .print_usage=usage
+};
+static const cmd_spec_t *const commands[] = {&spec};
+static const aishell_module_v1 module = {
+ sizeof(module), AISHELL_ABI_V1, sizeof(spec), 1, commands, NULL
+};
+AISHELL_EXPORT const aishell_module_v1 *
+aishell_module_entry_v1(const aishell_host_v1 *host) { (void)host; return &module; }
+''')
+        binary = root / 'build/example-modules/hello.so'
+        subprocess.run(['cc', '-std=c17', '-Wall', '-Wextra', '-Werror', '-Isrc',
+                        '-shared', '-fPIC', '-DNAME=' + json.dumps(name),
+                        str(source), '-o', str(binary)], cwd=ROOT, check=True)
+        return binary
+
+    def test_catalog_cli_builds_from_compiled_inputs_without_c_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.copy_catalog_inputs(root)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('build_catalog.py', 'build_package.py'):
+                shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+            binary = self.compile_example_descriptor(root, 'descriptor-check')
+            output = root / 'catalog'
+            result = subprocess.run(
+                [sys.executable, scripts / 'build_catalog.py', '--version', '0.3.0',
+                 '--output', output], cwd=root, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            catalog = json.loads((output / 'catalog.json').read_bytes())
+            self.assertEqual(len(catalog['packages']), 24)
+            entries = {item['name']: item for item in catalog['packages']}
+            self.assertNotIn('hello', entries)
+            entry = entries['descriptor-check']
+            bundle = output / entry['path']
+            manifest = json.loads((bundle / 'pkg.json').read_bytes())
+            metadata = json.loads((bundle / 'metadata/commands.json').read_bytes())
+            self.assertEqual(entry['commands'], ['descriptor-check'])
+            self.assertEqual(entry['description'], 'Descriptor summary.')
+            self.assertEqual(manifest['commands'], entry['commands'])
+            self.assertEqual(manifest['description'], entry['description'])
+            self.assertEqual(metadata['commands'], [dict(
+                name='descriptor-check', summary='Descriptor summary.',
+                long_help='Descriptor details.', usage='Usage: descriptor-check [TEXT]')])
+            self.assertEqual((bundle / 'docs/descriptor-check.md').read_text(),
+                             '# descriptor-check\n\nDescriptor summary.\n\n## Usage\n\n'
+                             '```text\nUsage: descriptor-check [TEXT]\n```\n\n'
+                             'Descriptor details.\n')
+            self.assertEqual((bundle / 'lib/descriptor-check.so').read_bytes(),
+                             binary.read_bytes())
+
+    def test_package_count_limit_includes_both_special_modules(self):
+        builder = importlib.import_module('build_catalog')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.copy_catalog_inputs(root)
+            modules = root / 'build/modules'
+            names = (modules / '.stamp').read_text().splitlines()
+            for count in (62, 63):
+                with self.subTest(total=count + 2):
+                    while len(names) < count:
+                        name = f'fixture-{len(names):02d}.so'
+                        (modules / name).write_bytes(b'synthetic module')
+                        names.append(name)
+                    (modules / '.stamp').write_text('\n'.join(sorted(names)) + '\n')
+                    args = argparse.Namespace(output=root / f'output-{count}',
+                                              version='0.3.0')
+
+                    def command(path):
+                        return dict(name=path.stem, summary='Fixture.',
+                                    long_help='', usage='Usage: ' + path.stem)
+
+                    with patch.object(builder, 'ROOT', root), patch.object(
+                            builder, 'read_command', side_effect=command) as export:
+                        if count == 62:
+                            builder.build(args)
+                            index = json.loads((args.output / 'catalog.json').read_bytes())
+                            self.assertEqual(len(index['packages']), 64)
+                            self.assertEqual(export.call_count, 64)
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'too many catalog packages'):
+                                builder.build(args)
+                            export.assert_not_called()
+                            self.assertFalse(args.output.exists())
+
     def test_unlisted_input_files_are_rejected_before_native_loading(self):
         builder = importlib.import_module('build_catalog')
         with tempfile.TemporaryDirectory() as temporary:
@@ -224,12 +316,15 @@ int main(void) {
                 with self.assertRaisesRegex(ValueError, 'version'):
                     builder.build(argparse.Namespace(output=output, version=version))
                 self.assertFalse(output.exists())
-        for name in ('../escape', '/absolute', 'bad_name', 'x' * 61):
+        for name in ('../escape', '/absolute', 'bad_name', 'x' * 61, 'x' * 60, 'echo'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
-                output = Path(temporary) / 'catalog'
-                with patch.object(builder, 'specifications', return_value=[
-                        (None, None, name), (None, None, 'hello')]):
-                    with self.assertRaisesRegex(ValueError, 'unsafe'):
+                root = Path(temporary)
+                self.copy_catalog_inputs(root)
+                self.compile_example_descriptor(root, name)
+                output = root / 'catalog'
+                with patch.object(builder, 'ROOT', root):
+                    with self.assertRaisesRegex(ValueError, 'duplicate' if name == 'echo'
+                                                else 'unsafe'):
                         builder.build(argparse.Namespace(output=output, version='0.3.0'))
                 self.assertFalse(output.exists())
         for kind in ('symlink', 'hardlink', 'fifo', 'corrupt'):

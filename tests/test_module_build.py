@@ -34,6 +34,37 @@ class ModuleBuild(unittest.TestCase):
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
             for p in output.iterdir()})
 
+    def test_catalog_rechecks_module_inventory_after_source_removal(self):
+        shutil.copytree(ROOT / 'src', self.base / 'src')
+        shutil.copytree(ROOT / 'scripts', self.base / 'scripts')
+        shutil.copy2(ROOT / 'Makefile', self.base / 'Makefile')
+        for name in ('modules', 'example-modules', 'catalog-modules'):
+            shutil.copytree(ROOT / 'build' / name, self.base / 'build' / name)
+        # Treat the copied products as current without rebuilding the fixture.
+        for relative in ('modules/.stamp', 'example-modules/hello.so',
+                         'catalog-modules/echo.so'):
+            os.utime(self.base / 'build' / relative)
+        env = dict(os.environ, MAKEFLAGS='', MFLAGS='', MAKEOVERRIDES='')
+
+        def catalog(version):
+            return subprocess.run(['make', 'catalog', 'CATALOG_VERSION=' + version],
+                                  cwd=self.base, env=env, capture_output=True,
+                                  timeout=30)
+
+        result = catalog('1.0.0')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(b'scripts/build_modules.py', result.stdout)
+        prior = self.base / 'build/catalog-1.0.0/catalog.json'
+        self.assertIn(b'"name": "pwd"', prior.read_bytes())
+        (self.base / 'src/cmd_pwd.c').unlink()
+        result = catalog('1.0.1')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(b'unexpected module output', result.stderr)
+        self.assertIn(b'pwd.so', result.stderr)
+        self.assertFalse((self.base / 'build/catalog-1.0.1').exists())
+        self.assertIn(b'"name": "pwd"', prior.read_bytes())
+        self.assertTrue((self.base / 'build/modules/pwd.so').is_file())
+
     def test_hello_dependency_closure(self):
         shutil.copytree(ROOT / 'src', self.base / 'src')
         shutil.copytree(ROOT / 'scripts', self.base / 'scripts')

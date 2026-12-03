@@ -274,8 +274,14 @@ def build(args):
         require(output != resolved and output not in resolved.parents,
                 'input/output ancestry overlap: ' + str(path))
     raw = regular_read(args.manifest, 65536)
-    manifest = json_read(raw, 65536)
-    manifest_check(manifest)
+    source_record = json_read(raw, 65536)
+    common = {'schema_version', 'name', 'version', 'files', 'dependencies'}
+    require(isinstance(source_record, dict), 'expected package source record')
+    recipe = set(source_record) == common
+    if recipe:
+        ordered_list(source_record['files'], 64, path_valid)
+    else:
+        manifest_check(source_record)
     no_links(args.exporter)
     with tempfile.TemporaryFile() as exported:
         subprocess.run([args.exporter.absolute()], stdout=exported,
@@ -283,16 +289,33 @@ def build(args):
         exported.seek(0)
         command = json_read(exported.read(262145), 262144)
     command_check(command)
-    require([command['name']] == manifest['commands'],
-            'exported commands do not match manifest')
+    name = command['name']
+    schema = source_record['schema_version']
+    require(type(schema) is int and schema in (1, 2), 'unsupported schema version')
+    binary_path = 'lib/' + name + '.so' if schema == 2 else 'bin/' + name
+    docs_path = 'docs/' + name + '.md'
+    generated = {binary_path, 'metadata/commands.json', docs_path}
+    support = set(source_record['files'])
+    if recipe:
+        require(not support & generated, 'support file conflicts with generated file')
+    else:
+        require([name] == source_record['commands'],
+                'exported commands do not match manifest')
+        support -= generated
+    manifest = source_record
+    if recipe:
+        manifest = dict(schema_version=schema, name=source_record['name'],
+                        version=source_record['version'], description=command['summary'],
+                        commands=[name], files=sorted(generated | support),
+                        docs=[docs_path], dependencies=source_record['dependencies'])
+        manifest_check(manifest)
+        # Keep the published layout for the stock recipe-based packages.
+        fields = ['  ' + json.dumps(key) + ': ' + json.dumps(value, ensure_ascii=False)
+                  for key, value in manifest.items()]
+        raw = ('{\n' + ',\n'.join(fields) + '\n}\n').encode('utf-8')
     metadata = {'schema_version': 1, 'package': manifest['name'],
                 'version': manifest['version'], 'commands': [command]}
-    binary_path = ('lib/' + command['name'] + '.so'
-                   if manifest['schema_version'] == 2
-                   else 'bin/' + command['name'])
-    generated = {binary_path, 'metadata/commands.json',
-                 'docs/' + command['name'] + '.md'}
-    source_inventory(args.manifest.parent, set(manifest['files']) - generated)
+    source_inventory(args.manifest.parent, support)
     no_links(args.output_root)
     args.output_root.mkdir(parents=True, exist_ok=True)
     destination = args.output_root / (manifest['name'] + '-' + manifest['version'])
@@ -316,7 +339,7 @@ def build(args):
                 data = (json.dumps(metadata, ensure_ascii=False,
                                    indent=2) + '\n').encode('utf-8')
                 require(len(data) <= 262144, 'metadata byte limit exceeded')
-            elif name == 'docs/' + command['name'] + '.md':
+            elif name == docs_path:
                 data = markdown(command).encode('utf-8')
             else:
                 data = regular_read(args.manifest.parent / name, 16777216)
