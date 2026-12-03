@@ -22,6 +22,28 @@
 #define NL_LIMIT 4096u
 #define NL_TIMEOUT_MS 1000
 
+/* Purpose: Read an optional bounded helper deadline without forwarding env.
+ * Args: none.
+ * Rets: Milliseconds in 1..120000, default 1000, or -1 for invalid input.
+ */
+static int helper_timeout(void)
+{
+    const char *text = getenv("BNF_NL_TIMEOUT_MS");
+    if (!text)
+        return NL_TIMEOUT_MS;
+    unsigned value = 0;
+    if (!*text)
+        return -1;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9' || value > 12000u)
+            return -1;
+        value = value * 10u + (unsigned)(*text - '0');
+        if (value > 120000u)
+            return -1;
+    }
+    return value ? (int)value : -1;
+}
+
 /* Purpose: Obtain a monotonic timestamp.
  * Args: none.
  * Rets: Milliseconds, or -1 on failure.
@@ -146,6 +168,9 @@ static int capture(int fd, pid_t pid, long long deadline, char *line,
  */
 static int helper_output(const char *path, char *query, char *line)
 {
+    int timeout = helper_timeout();
+    if (timeout < 0)
+        return -1;
     int input = catalog_fd();
     if (input < 0)
         return -1;
@@ -165,7 +190,7 @@ static int helper_output(const char *path, char *query, char *line)
         return -1;
     }
     siginfo_t observed = {0};
-    int count = capture(ends[0], pid, start + NL_TIMEOUT_MS, line, &observed);
+    int count = capture(ends[0], pid, start + timeout, line, &observed);
     close(ends[0]);
     /* Keep the PID reserved until after the last process-group signal. */
     if (observed.si_pid >= 0) {

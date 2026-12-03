@@ -1,3 +1,7 @@
+/* Summary: Declare the package list functions and result type.
+ * Purpose: Define how callers collect and release rows without parsing text.
+ */
+
 #ifndef HOST_PKG_LIST_H
 #define HOST_PKG_LIST_H
 #include "pkg_json.h" /* Decoded input tree. */

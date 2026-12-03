@@ -1,3 +1,7 @@
+/* Summary: Register the package list provider and collect result rows.
+ * Purpose: Let the CLI and MCP use the same read-only package inventory.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #include "host_pkg_list.h"  /* Typed result and decoded input. */
 #include "module_runtime.h" /* Host provider registration. */

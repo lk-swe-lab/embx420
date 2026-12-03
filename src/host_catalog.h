@@ -1,3 +1,7 @@
+/* Summary: Declare the catalog and shell control functions.
+ * Purpose: Let the shell list available and loaded packages and load bundles.
+ */
+
 #ifndef HOST_CATALOG_H
 #define HOST_CATALOG_H
 

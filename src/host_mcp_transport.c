@@ -4,10 +4,11 @@
 
 #define _GNU_SOURCE
 #include "host_mcp_transport.h" /* Local service API. */
+#include "host_execute.h"       /* host_try_stderr_notice. */
 #include "host_mcp.h"           /* Accepted frame handler and limits. */
 #include "pkg_fs.h"             /* pkg_dir_open, pkg_child_dir, dirs. */
 #include <errno.h>              /* errno, EINTR, ENOENT. */
-#include <fcntl.h>              /* openat, fcntl, O_*, AT_SYMLINK_NOFOLLOW. */
+#include <fcntl.h>              /* openat, fcntl, O_*, AT_*. */
 #include <limits.h>             /* PATH_MAX. */
 #include <poll.h>               /* poll, pollfd, POLL*. */
 #include <stdint.h>             /* int64_t. */
@@ -17,9 +18,10 @@
 #include <sys/random.h>         /* getrandom, GRND_NONBLOCK. */
 #include <sys/socket.h>         /* socket, bind, listen, SOCK_*, AF_UNIX. */
 #include <sys/stat.h>           /* fstat, fstatat, lstat, fchmod, umask. */
+#include <sys/uio.h>            /* iovec, pwritev2, RWF_NOWAIT. */
 #include <sys/un.h>             /* sockaddr_un. */
 #include <time.h>               /* clock_gettime, CLOCK_MONOTONIC. */
-#include <unistd.h>             /* close, geteuid, read, readlink, unlinkat. */
+#include <unistd.h>             /* close, read, isatty, STDERR_FILENO, etc. */
 
 #define SOCKET_NAME "mcp.sock"
 #define RELAY_KEY "relay.token"
@@ -28,6 +30,7 @@
 #define STEP_MS_MAX 3000
 
 static int step_ms = STEP_MS_MAX;
+static int service_started;
 
 static int directory = -1, workspace = -1, listener = -1, bound;
 
@@ -66,18 +69,49 @@ static struct {
     host_mcp_reply reply;
 } peer = {.fd = -1};
 
-/* Purpose: Release the peer and all per-session data.
- * Args: none. Rets: void.
+/* Purpose: Write a fixed operational event to the shell's diagnostics.
+ * Args: event is an internal literal, never request or credential data.
+ * Rets: void. Notes: Logging is best effort and does not affect status.
  */
-static void close_peer(void)
+static void log_event(const char *event)
 {
-    if (peer.fd >= 0)
+    char line[96];
+    int len = snprintf(line, sizeof(line), "aishell: MCP %s\n", event);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        return;
+    int flags = fcntl(STDERR_FILENO, F_GETFL);
+    if (flags < 0 || (flags & O_PATH) || (flags & O_ACCMODE) == O_RDONLY)
+        return;
+    struct stat info;
+    if (fstat(STDERR_FILENO, &info))
+        return;
+    if (S_ISSOCK(info.st_mode)) {
+        (void)send(STDERR_FILENO, line, (size_t)len,
+                   MSG_DONTWAIT | MSG_NOSIGNAL);
+    } else if (S_ISREG(info.st_mode)) {
+        struct iovec record = {line, (size_t)len};
+        (void)pwritev2(STDERR_FILENO, &record, 1, -1, RWF_NOWAIT);
+    } else if (S_ISFIFO(info.st_mode))
+        host_try_stderr_notice(line, (size_t)len, 1);
+    else if (S_ISCHR(info.st_mode) && isatty(STDERR_FILENO))
+        host_try_stderr_notice(line, (size_t)len, 0);
+}
+
+/* Purpose: Release the peer and all per-session data.
+ * Args: event is a fixed diagnostic for closing an open peer. Rets: void.
+ */
+static void close_peer(const char *event)
+{
+    int active = peer.fd >= 0;
+    if (active)
         close(peer.fd);
     if (host_upload_clear(&peer.session.upload))
         fputs("aishell: cannot clean MCP upload stage\n", stderr);
     free(peer.reply.data);
     explicit_bzero(&peer, sizeof(peer));
     peer.fd = -1;
+    if (active)
+        log_event(event);
 }
 
 /* Purpose: Check that two observations name the same inode.
@@ -132,7 +166,7 @@ static int remove_auto_dir(void)
 int host_mcp_stop(void)
 {
     int status = 0;
-    close_peer();
+    close_peer("peer closed (service stopping)");
     if (bound) {
         struct stat current;
         if (fstatat(directory, SOCKET_NAME, &current, AT_SYMLINK_NOFOLLOW))
@@ -157,6 +191,10 @@ int host_mcp_stop(void)
     explicit_bzero(server_token, sizeof(server_token));
     if (status)
         fputs("aishell: cannot remove MCP endpoint\n", stderr);
+    if (service_started) {
+        service_started = 0;
+        log_event("service stopped");
+    }
     return status;
 }
 
@@ -302,6 +340,8 @@ static int start(const char *path, const char *work_path, int admin)
         package_admin = admin;
         if (admin)
             (void)host_upload_policy_read(&upload_policy, directory);
+        service_started = 1;
+        log_event("service started");
         return 0;
     }
     host_mcp_stop();
@@ -399,8 +439,11 @@ void host_mcp_start_default(void)
         (st.st_uid == owner || st.st_uid == 0) &&
         (!(st.st_mode & 0022) || (st.st_mode & S_ISVTX)) &&
         !create_auto_dir(parent) && !check_auto_path() &&
-        !create_auto_token() && !bind_listener())
+        !create_auto_token() && !bind_listener()) {
+        service_started = 1;
+        log_event("service started");
         return;
+    }
     if (parent >= 0 && auto_parent < 0)
         close(parent);
     host_mcp_stop();
@@ -450,8 +493,10 @@ static int progressed(ssize_t count)
 {
     if (count > 0)
         return 1;
-    if (count == 0 || (errno != EINTR && errno != EAGAIN))
-        close_peer();
+    if (count == 0)
+        close_peer("peer closed (EOF)");
+    else if (errno != EINTR && errno != EAGAIN)
+        close_peer("peer closed (I/O error)");
     return 0;
 }
 
@@ -472,7 +517,7 @@ static void receive_token(void)
         different |= peer.token[i] ^ server_token[i];
     explicit_bzero(peer.token, sizeof(peer.token));
     if (different)
-        close_peer();
+        close_peer("peer closed (admission rejected)");
     else {
         peer.used = 0;
         peer.phase = ACK;
@@ -499,7 +544,7 @@ static void receive_frame(int64_t now)
     peer.used += (size_t)got;
     if (peer.frame[peer.used - 1] != '\n') {
         if (peer.used == sizeof(peer.frame))
-            close_peer();
+            close_peer("peer closed (frame too large)");
         return;
     }
     host_mcp_status status =
@@ -507,16 +552,22 @@ static void receive_frame(int64_t now)
                         &peer.reply);
     peer.used = 0;
     if (status != HOST_MCP_REPLY && status != HOST_MCP_SILENT) {
-        close_peer();
+        close_peer("peer closed (frame handling failed)");
         return;
     }
     now = now_ms();
-    if (now < 0 || (peer.handshake_due && now >= peer.handshake_due)) {
-        close_peer();
+    if (now < 0) {
+        close_peer("peer closed (clock error)");
         return;
     }
-    if (peer.session.phase == MCP_READY)
+    if (peer.handshake_due && now >= peer.handshake_due) {
+        close_peer("peer closed (timeout)");
+        return;
+    }
+    if (peer.handshake_due && peer.session.phase == MCP_READY) {
         peer.handshake_due = 0;
+        log_event("session ready");
+    }
     peer.io_due = status == HOST_MCP_REPLY ? now + step_ms : 0;
 }
 
@@ -533,6 +584,7 @@ static void send_pending(int64_t now)
                 peer.session.upload_policy = &upload_policy;
             peer.phase = FRAMES;
             peer.handshake_due = now + step_ms;
+            log_event("peer admitted");
         }
         return;
     }
@@ -607,7 +659,7 @@ int host_mcp_wait(void)
         if (now < 0)
             goto service_error;
         if (due && now >= due) {
-            close_peer();
+            close_peer("peer closed (timeout)");
             due = 0;
         }
         int64_t wake = expire_upload(now);
@@ -632,8 +684,10 @@ int host_mcp_wait(void)
             goto service_error;
         (void)expire_upload(now);
         short events = fds[2].revents;
-        if ((due && now >= due) || (events & (POLLERR | POLLNVAL)))
-            close_peer();
+        if (due && now >= due)
+            close_peer("peer closed (timeout)");
+        else if (events & (POLLERR | POLLNVAL))
+            close_peer("peer closed (I/O error)");
         else if (events & (interest | POLLHUP)) {
             if (interest == POLLOUT)
                 send_pending(now);

@@ -87,7 +87,15 @@ class Relay(unittest.TestCase):
         self.assertEqual(relay.communicate(timeout=5), (b'', b''))
         self.assertEqual(relay.returncode, 0)
         host.stdin.write(b':mcp status\n:quit\n')
-        self.assertEqual(host.communicate(timeout=5), (b'mcp: on\n', b''))
+        out, errors = host.communicate(timeout=5)
+        self.assertEqual(out, b'mcp: on\n')
+        self.assertEqual(errors.splitlines(), [
+            b'aishell: MCP service started',
+            b'aishell: MCP peer admitted',
+            b'aishell: MCP session ready',
+            b'aishell: MCP peer closed (EOF)',
+            b'aishell: MCP service stopped',
+        ])
         self.assertEqual(host.returncode, 0)
         self.assertFalse(run.exists())
 

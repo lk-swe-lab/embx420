@@ -8,6 +8,9 @@ scripts/*
 !scripts/build_modules.py
 !scripts/build_catalog.py
 !scripts/mcp_relay.py
+!scripts/openai_helper.py
+!scripts/codex_helper.py
+!scripts/codex_model.json
 !scripts/build_host_release.py
 !scripts/bootstrap_dependencies.py
 .tmp/

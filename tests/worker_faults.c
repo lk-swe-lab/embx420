@@ -2,6 +2,7 @@
 #include <dirent.h>   /* opendir, readdir, closedir. */
 #include <errno.h>    /* errno, EMFILE, EAGAIN, ENOMEM, EIO. */
 #include <fcntl.h>    /* fcntl, O_*, F_GETFL, AT_SYMLINK_NOFOLLOW. */
+#include <poll.h>     /* poll, pollfd, POLL*. */
 #include <pthread.h>  /* pthread_create, pthread_join types. */
 #include <signal.h>   /* raise, SIGINT, SIGQUIT. */
 #include <spawn.h>    /* posix_spawn types. */
@@ -166,12 +167,29 @@ int __wrap_fprintf(FILE *stream, const char *format, ...)
     return result;
 }
 
-/* Purpose: Inject a staged upload or background notice write failure.
+/* Purpose: Observe or inject upload and diagnostic write failures.
  * Args: fd, data and size are the write arguments.
  * Rets: Real result or -1 with ENOSPC or EAGAIN.
  */
 ssize_t __wrap_write(int fd, const void *data, size_t size)
 {
+    const char *mcp_reader = getenv("AISHELL_MCP_LOG_READER");
+    static const char started[] = "aishell: MCP service started\n";
+    if (mcp_reader && size == sizeof(started) - 1 &&
+        !memcmp(data, started, sizeof(started) - 1)) {
+        (void)__real_close(atoi(mcp_reader));
+        /* An unrelated write must see the last reader go away. Poll instead
+         * of writing on stderr from this probe and raising another SIGPIPE. */
+        struct pollfd inherited = {.fd = STDERR_FILENO, .events = POLLOUT};
+        int no_reader = poll(&inherited, 1, 0) == 1 &&
+                        (inherited.revents & POLLERR);
+        static const char gone[] = "stderr has no reader\n";
+        static const char pinned[] = "stderr reader is pinned\n";
+        if (no_reader)
+            (void)__real_write(STDOUT_FILENO, gone, sizeof(gone) - 1);
+        else
+            (void)__real_write(STDOUT_FILENO, pinned, sizeof(pinned) - 1);
+    }
     static const char prefix[] = "aishell: [";
     const char *reader = getenv("AISHELL_NOTICE_READER");
     if (reader && size >= sizeof(prefix) - 1 &&

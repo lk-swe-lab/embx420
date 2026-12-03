@@ -13,7 +13,10 @@ or socket. `list_files` still requires a configured workspace. Host credentials,
 extra descriptors, and the interactive input stream are not passed to the helper.
 
 The helper must exit zero and return one printable ASCII JSON line (at most
-4096 bytes, plus an optional LF) within one second. Example:
+4096 bytes, plus an optional LF). The default deadline is one second.
+`BNF_NL_TIMEOUT_MS` can select 1..120000 decimal milliseconds. Invalid values
+stop input before helper startup. The setting is not forwarded to the helper.
+Example:
 
 ```json
 {"name":"hello","arguments":{"name":"learner"}}
@@ -23,7 +26,9 @@ AiShell validates the proposal with the ordinary MCP tool rules before it asks
 for confirmation. It never interprets the proposal as shell text. There is no
 second helper call. Invalid proposals or helper failures stop input; AiShell
 does not invent a fallback. The deterministic offline helper in the test suite
-stands in for a provider. No provider is configured or contacted.
+stands in for a provider and never contacts one. No provider is enabled by
+default. See [laptop model helpers](NL_PROVIDERS.md) for the optional Codex
+subscription and separate OpenAI API adapters.
 
 This Linux/glibc 2.34+ laptop feature is opt-in; builds can omit it with
 `CPPFLAGS=-DAISHELL_NO_NL`. MCP waits while the operator confirms, so tool routes

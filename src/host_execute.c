@@ -329,6 +329,35 @@ static void try_pipe_notice(int fd, const char *line, size_t len)
         abort();
 }
 
+/* Purpose: Try one short notice without waiting for stderr capacity.
+ * Args: line has len bytes. The caller checked that stderr is writable and
+ * is a pipe (fifo is nonzero) or a terminal (fifo is zero).
+ * Rets: void. Notes: Do not change inherited descriptor flags.
+ */
+void host_try_stderr_notice(const char *line, size_t len, int fifo)
+{
+    /* A separate write-only description preserves the inherited flags
+     * without adding a pipe reader. If no readers remain, skip the notice.
+     */
+    int fd = open("/proc/self/fd/2",
+                  O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0)
+        return;
+    if (fifo) {
+        try_pipe_notice(fd, line, len);
+    } else {
+        /* Do not suspend idle maintenance for terminal job control. */
+        sigset_t block, saved;
+        sigemptyset(&block);
+        sigaddset(&block, SIGTTOU);
+        if (!pthread_sigmask(SIG_BLOCK, &block, &saved)) {
+            (void)write(fd, line, len);
+            pthread_sigmask(SIG_SETMASK, &saved, NULL);
+        }
+    }
+    close(fd);
+}
+
 /* Purpose: Try one short job notice without waiting for stderr capacity.
  * Args: format and optional printf arguments form one complete notice.
  * Rets: void. Notes: Drop notices for unsupported or unwritable sinks.
@@ -356,32 +385,11 @@ static void background_notice(const char *format, ...)
     va_end(ap);
     if (len <= 0 || (size_t)len >= sizeof(line))
         return;
-    if (socket) {
+    if (socket)
         (void)send(STDERR_FILENO, line, (size_t)len,
                    MSG_DONTWAIT | MSG_NOSIGNAL);
-        return;
-    }
-
-    /* A separate write-only description preserves the inherited flags
-     * without adding a pipe reader. If no readers remain, skip the notice.
-     */
-    int fd = open("/proc/self/fd/2",
-                  O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-    if (fd < 0)
-        return;
-    if (fifo) {
-        try_pipe_notice(fd, line, (size_t)len);
-    } else {
-        /* Do not suspend idle maintenance for terminal job control. */
-        sigset_t block, saved;
-        sigemptyset(&block);
-        sigaddset(&block, SIGTTOU);
-        if (!pthread_sigmask(SIG_BLOCK, &block, &saved)) {
-            (void)write(fd, line, (size_t)len);
-            pthread_sigmask(SIG_SETMASK, &saved, NULL);
-        }
-    }
-    close(fd);
+    else
+        host_try_stderr_notice(line, (size_t)len, fifo);
 }
 
 /* Purpose: Start one explicitly registered executable without waiting.

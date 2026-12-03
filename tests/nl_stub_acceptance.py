@@ -33,9 +33,27 @@ class NaturalInputStubAcceptance(unittest.TestCase):
             f'os.write(1, {output!r})\n' + tail + f'raise SystemExit({status})\n')
         self.helper.chmod(0o700)
 
-    def host_config(self, enabled=True, loaded=True):
+    def test_configured_timeout_allows_a_bounded_network_helper(self):
+        self.install_helper(tail='import time\ntime.sleep(1.1)\n')
+        result = self.run_host(b'@query\nyes\n', helper_timeout='2500')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['result'], RESULT)
+        self.assert_closed(self.run_host(b'@query\nyes\n'))
+
+    def test_invalid_timeout_never_starts_helper(self):
+        self.install_helper()
+        for value in ('', '0', '-1', '120001', '99999999999999', '1.5', ' 1000', '1000x'):
+            with self.subTest(value=value):
+                self.assert_closed(self.run_host(b'@query\nyes\n', helper_timeout=value))
+                self.assertFalse(self.called.exists())
+        for value in ('1', '120000'):
+            self.assertEqual(self.run_host(b'print ok\n', helper_timeout=value).stdout, b'ok')
+
+    def host_config(self, enabled=True, loaded=True, helper_timeout=None):
         env = {'HOME': str(self.home), 'PATH': '/nonexistent', 'LC_ALL': 'C',
                'PRIVATE_FIXTURE': 'not for helper'}
+        if helper_timeout is not None:
+            env['BNF_NL_TIMEOUT_MS'] = helper_timeout
         if enabled:
             env['BNF_NL_HELPER'] = str(self.helper)
         args = [str(PROGRAM), '--no-mcp', '--catalog', str(CATALOG),

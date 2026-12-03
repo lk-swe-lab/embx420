@@ -14,6 +14,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import termios
 import time
 import tty
 import unittest
@@ -58,10 +59,11 @@ class Transport(unittest.TestCase):
         path = Path(os.environ['AISHELL_FAULT_PROGRAM']).resolve()
         return [path, '--no-mcp']
 
-    def start_host(self, stdin=subprocess.PIPE):
+    def start_host(self, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                   pass_fds=()):
         self.child = subprocess.Popen(self.host, stdin=stdin, bufsize=0,
                                       stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE,
+                                      stderr=stderr, pass_fds=pass_fds,
                                       cwd=self.run_dir, env=self.env)
         self.addCleanup(self.reap, self.child)
 
@@ -79,6 +81,13 @@ class Transport(unittest.TestCase):
         assert stream is not None
         self.assertTrue(select.select([stream], [], [], 5)[0],
                         f'no shell output: expected {expected!r}')
+        self.assertEqual(stream.readline(), expected)
+
+    def diagnostic(self, expected):
+        stream = self.child.stderr
+        assert stream is not None
+        self.assertTrue(select.select([stream], [], [], 5)[0],
+                        f'no diagnostic: expected {expected!r}')
         self.assertEqual(stream.readline(), expected)
 
     def local(self, data):
@@ -880,7 +889,8 @@ class Transport(unittest.TestCase):
         self.child.stdin.write(b'\n')
         _, err = self.child.communicate(timeout=5)
         self.assertEqual(self.child.returncode, 42, err)
-        self.assertEqual(err, b'')
+        self.assertEqual(err.splitlines(), [b'aishell: MCP service started',
+                                            b'aishell: MCP service stopped'])
         self.assertFalse(run_dir.exists(), 'owned runtime directory survived')
 
     @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
@@ -919,6 +929,8 @@ class Transport(unittest.TestCase):
                 self.assertEqual(result.stdout, b'mcp: off\n')
                 self.assertTrue(result.stderr.endswith(
                     b'aishell: cannot start MCP service\n'), result)
+                self.assertNotIn(b'MCP service started', result.stderr)
+                self.assertNotIn(b'MCP service stopped', result.stderr)
                 self.assertEqual(list(self.root.iterdir()), [self.run_dir])
 
     def test_default_listener_leaves_no_socket_when_fds_are_exhausted(self):
@@ -1465,6 +1477,9 @@ class Transport(unittest.TestCase):
         with self.admit() as peer, peer.makefile('rb') as reader:
             self.ready(peer, reader)
             tools = self.rpc(peer, reader, 'tools/list')['result']
+            self.diagnostic(b'aishell: MCP service started\n')
+            self.diagnostic(b'aishell: MCP peer admitted\n')
+            self.diagnostic(b'aishell: MCP session ready\n')
             self.local(b'gate &\n:mcp status\n')
             stream = self.child.stderr
             self.assertTrue(select.select([stream], [], [], 5)[0])
@@ -1516,6 +1531,152 @@ class Transport(unittest.TestCase):
             self.assertEqual(json.loads(reader.readline())['id'], 4)
             peer.shutdown(socket.SHUT_WR)
             self.assertEqual(reader.read(), b'')
+
+    def test_operational_log_reports_lifecycle_without_peer_data(self):
+        self.key = b'private-admission-token-for-test'
+        self.token.write_bytes(self.key)
+        self.start_host()
+        self.local(b':mcp timeout 500\n')
+        self.start_service()
+        with self.connect() as peer:
+            peer.sendall(b'!' * len(self.key))
+            self.assert_closed(peer.recv)
+        with self.connect() as peer:
+            self.assert_closed(peer.recv)
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            ident = 'private-request-id-for-test'
+            peer.sendall(request('ping', ident))
+            self.assertEqual(json.loads(reader.readline())['id'], ident)
+            peer.shutdown(socket.SHUT_WR)
+            self.assert_closed(reader.read)
+        self.local(b':mcp stop\n:mcp stop\n:mcp status\n')
+        self.output(b'mcp: off\n')
+        self.local(b':quit\n')
+        out, errors = self.child.communicate(timeout=5)
+        self.assertEqual((self.child.returncode, out), (0, b''))
+        self.assertFalse(self.endpoint.exists())
+        self.assertNotIn(self.key, errors)
+        self.assertNotIn(b'!' * len(self.key), errors)
+        self.assertNotIn(ident.encode(), errors)
+        self.assertNotIn(os.fsencode(self.run_dir), errors)
+        self.assertEqual(errors.splitlines(), [
+            b'aishell: MCP service started',
+            b'aishell: MCP peer closed (admission rejected)',
+            b'aishell: MCP peer closed (timeout)',
+            b'aishell: MCP peer admitted',
+            b'aishell: MCP session ready',
+            b'aishell: MCP peer closed (EOF)',
+            b'aishell: MCP service stopped',
+        ])
+
+    def test_operational_log_does_not_wait_for_stderr_pipe(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        block = b'x' * os.fpathconf(write_fd, 'PC_PIPE_BUF')
+        os.set_blocking(write_fd, False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(write_fd, block)
+        os.set_blocking(write_fd, True)
+        self.start_host(stderr=write_fd)
+        self.start_service()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            self.assertEqual(self.rpc(peer, reader, 'ping')['result'], {})
+            self.local(b':mcp stop\n:mcp status\n')
+            self.output(b'mcp: off\n')
+            self.assert_closed(reader.read)
+        self.local(b':quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(self.endpoint.exists())
+        self.assertTrue(os.get_blocking(write_fd))
+
+    def test_operational_log_survives_closed_stderr_pipe(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, write_fd)
+        os.close(read_fd)
+        self.start_host(stderr=write_fd)
+        self.start_service()
+        self.local(b':quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(self.endpoint.exists())
+
+    @unittest.skipUnless('AISHELL_FAULT_PROGRAM' in os.environ,
+                         'needs the fault-linked host')
+    def test_operational_log_does_not_keep_stderr_reader(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        self.host = self.fault_host()
+        self.env['AISHELL_MCP_LOG_READER'] = str(reader)
+        try:
+            self.start_host(stderr=writer, pass_fds=(reader,))
+        finally:
+            os.close(reader)
+        self.local(b':mcp start .\n:mcp status\n')
+        self.output(b'stderr has no reader\n')
+        self.output(b'mcp: on\n')
+        self.local(b':quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertTrue(os.get_blocking(writer))
+        self.assertFalse(self.endpoint.exists())
+
+    def test_operational_log_does_not_stop_background_terminal(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
+        tty.setraw(slave)
+        attrs = termios.tcgetattr(slave)
+        attrs[3] |= termios.TOSTOP
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        # Keep a foreground parent in the same session: an orphaned group
+        # would not stop on SIGTTOU. Only stderr uses the terminal.
+        launcher = '''
+import fcntl, os, signal, sys, termios
+
+def expire(*args):
+    raise TimeoutError('background host did not exit')
+
+os.setsid()
+fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTTOU})
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, 0)
+    os.execv(sys.argv[1], sys.argv[1:])
+signal.signal(signal.SIGALRM, expire)
+signal.alarm(4)
+reaped = False
+try:
+    _, status = os.waitpid(pid, os.WUNTRACED)
+    if os.WIFSTOPPED(status):
+        print('background host stopped: ' + signal.Signals(os.WSTOPSIG(status)).name,
+              flush=True)
+        sys.exit(1)
+    reaped = True
+    sys.exit(os.waitstatus_to_exitcode(status))
+finally:
+    signal.alarm(0)
+    if not reaped:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+'''
+        self.host = [sys.executable, '-I', '-B', '-c', launcher, *self.host]
+        self.start_host(stderr=slave)
+        self.start_service()
+        self.local(b':mcp stop\n:mcp status\n:quit\n')
+        self.output(b'mcp: off\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(self.endpoint.exists())
+        self.assertTrue(os.get_blocking(slave))
+        expected = b'aishell: MCP service started\naishell: MCP service stopped\n'
+        actual = bytearray()
+        while len(actual) < len(expected):
+            self.assertTrue(select.select([master], [], [], 5)[0])
+            actual.extend(os.read(master, 4096))
+        self.assertEqual(actual, expected)
 
     def test_operator_timeout_bounds_admission(self):
         self.start_host()
@@ -1648,16 +1809,19 @@ class Transport(unittest.TestCase):
         self.output(b'Available packages:\n')
         prompt()
         os.write(master, b':mcp start .\n')
+        self.diagnostic(b'aishell: MCP service started\n')
         prompt()
         os.write(master, b':mcp sta')
         with self.admit() as peer, peer.makefile('rb') as reader:
             self.ready(peer, reader)
             peer.sendall(request('ping', 2))
             self.assertEqual(json.loads(reader.readline())['id'], 2)
+            self.diagnostic(b'aishell: MCP peer admitted\n')
+            self.diagnostic(b'aishell: MCP session ready\n')
             self.assertFalse(select.select([errors], [], [], 0.05)[0])
-        os.write(master, b'tus\n')
-        self.output(b'mcp: on\n')
-        prompt()
+            os.write(master, b'tus\n')
+            self.output(b'mcp: on\n')
+            prompt()
         os.write(master, b':quit\n')
         self.assertEqual(self.child.wait(timeout=5), 0)
         self.assertFalse(self.endpoint.exists())
@@ -1672,8 +1836,9 @@ class Transport(unittest.TestCase):
         self.child.stdin.close()
         self.child.stdin = None
         out, errors = self.child.communicate(timeout=5)
-        self.assertEqual((self.child.returncode, out, errors),
-                         (0, content, b''))
+        self.assertEqual((self.child.returncode, out), (0, content))
+        self.assertEqual(errors.splitlines(), [b'aishell: MCP service started',
+                                               b'aishell: MCP service stopped'])
         self.assertFalse(self.endpoint.exists())
 
     def test_unread_replies_do_not_block_local_commands(self):

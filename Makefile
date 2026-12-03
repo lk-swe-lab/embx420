@@ -562,6 +562,8 @@ sanitize-mcp-relay: build/mcp-relay-asan build/test-mcp-relay-drain-asan \
 test-nl: build/aishell catalog
 	$(MCP_TEST_CATALOG) python3 -B tests/nl_stub_acceptance.py -v
 	python3 -B tests/test_parser_baseline.py -v
+	python3 -B tests/test_openai_helper.py -v
+	python3 -B tests/test_codex_helper.py -v
 
 sanitize-nl: build/aishell-asan catalog
 	$(MCP_TEST_CATALOG) ASAN_OPTIONS=detect_leaks=1 \

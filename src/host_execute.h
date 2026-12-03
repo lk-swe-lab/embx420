@@ -5,6 +5,8 @@
 #ifndef HOST_EXECUTE_H
 #define HOST_EXECUTE_H
 #include "execution_abi.h" /* aishell_worker_v1. */
+#include <stddef.h>        /* size_t. */
+void host_try_stderr_notice(const char *line, size_t len, int fifo);
 int host_background_start(const char *path, char **argv);
 int host_background_poll(void);
 void host_background_drain(void);

@@ -1,6 +1,0 @@
-build/
-__pycache__/
-*.swp
-*.swo
-core
-core.*

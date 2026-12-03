@@ -266,6 +266,14 @@ The shell serves MCP between foreground commands, including while waiting for
 more input. A foreground command or a blocked filesystem call can delay the
 service; this timeout does not interrupt that work.
 
+The service reports start, successful peer admission, session readiness,
+peer closure with a reason, and stop on standard error. These diagnostics
+omit tokens, peer details, paths, and request or reply data. They are best
+effort: events can be dropped if standard error is full, unavailable, or
+cannot accept a nonblocking write. In particular, direct file redirection
+requires filesystem support for nonblocking writes; use a pipe to a log
+collector otherwise.
+
 Run `make test-mcp-transport` for the local suite. With SDK 2.0.0 already
 installed, run `make test-mcp-sdk MCP_PYTHON=/path/to/python`. No test installs
 the SDK or changes client configuration.
