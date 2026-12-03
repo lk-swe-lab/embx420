@@ -1,26 +1,57 @@
+/* Summary: Run the private local MCP socket.
+ * Purpose: Authenticate clients and exchange MCP messages in the shell loop.
+ */
+
 #define _GNU_SOURCE
 #include "host_mcp_transport.h" /* Local service API. */
 #include "host_mcp.h"           /* Accepted frame handler and limits. */
-#include "pkg_fs.h"             /* pkg_dir_open, pkg_dirs_disjoint. */
+#include "pkg_fs.h"             /* pkg_dir_open, pkg_child_dir, dirs. */
 #include <errno.h>              /* errno, EINTR, ENOENT. */
-#include <fcntl.h>              /* openat, O_*, AT_SYMLINK_NOFOLLOW. */
+#include <fcntl.h>              /* openat, fcntl, O_*, AT_SYMLINK_NOFOLLOW. */
+#include <limits.h>             /* PATH_MAX. */
 #include <poll.h>               /* poll, pollfd, POLL*. */
 #include <stdint.h>             /* int64_t. */
-#include <stdlib.h>             /* free. */
+#include <stdlib.h>             /* free, getenv, mkdtemp. */
 #include <stdio.h>              /* puts, fflush, snprintf, stdio streams. */
 #include <string.h>             /* strcmp, memcpy, explicit_bzero. */
+#include <sys/random.h>         /* getrandom, GRND_NONBLOCK. */
 #include <sys/socket.h>         /* socket, bind, listen, SOCK_*, AF_UNIX. */
-#include <sys/stat.h>           /* fstat, fstatat, umask, S_IS*. */
+#include <sys/stat.h>           /* fstat, fstatat, lstat, fchmod, umask. */
 #include <sys/un.h>             /* sockaddr_un. */
 #include <time.h>               /* clock_gettime, CLOCK_MONOTONIC. */
 #include <unistd.h>             /* close, geteuid, read, readlink, unlinkat. */
 
 #define SOCKET_NAME "mcp.sock"
+#define RELAY_KEY "relay.token"
+#define AUTO_LEAF "am-XXXXXX"
 #define TOKEN_SIZE 32u
 #define STEP_MS 3000
 
 static int directory = -1, workspace = -1, listener = -1, bound;
-static struct stat bound_socket;
+
+/* Purpose: Take a read-only discovery snapshot for local proposals.
+ * Args: reply starts empty and owns the snapshot on success.
+ * Rets: 0 on success, -1 on error.
+ */
+int host_mcp_local_catalog(host_mcp_reply *reply)
+{
+    return host_mcp_catalog(workspace, reply);
+}
+
+/* Purpose: Use ordinary tool handlers with the current workspace policy.
+ * Args: proposal and confirm are borrowed; reply receives owned bytes.
+ * Rets: See host_mcp_proposal.
+ */
+int host_mcp_local_proposal(const char *proposal, int (*confirm)(const char *),
+                            host_mcp_reply *reply)
+{
+    return host_mcp_proposal(proposal, confirm, workspace, reply);
+}
+static int package_admin;
+static host_upload_policy upload_policy = {.directory = -1};
+static int auto_parent = -1, auto_token = -1, auto_dir_known;
+static char auto_leaf[sizeof(AUTO_LEAF)];
+static struct stat bound_socket, auto_dir_stat;
 static unsigned char server_token[TOKEN_SIZE];
 static struct {
     int fd;
@@ -40,12 +71,60 @@ static void close_peer(void)
 {
     if (peer.fd >= 0)
         close(peer.fd);
+    if (host_upload_clear(&peer.session.upload))
+        fputs("aishell: cannot clean MCP upload stage\n", stderr);
     free(peer.reply.data);
     explicit_bzero(&peer, sizeof(peer));
     peer.fd = -1;
 }
 
-/* Purpose: Close the service and remove only its bound socket.
+/* Purpose: Check that two observations name the same inode.
+ * Args: a and b borrow stat data. Rets: true if the identities match.
+ */
+static int same_inode(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+/* Purpose: Remove only a matching entry from a pinned parent.
+ * Args: dir and leaf select the entry; owned is its identity; flags are
+ *       unlinkat flags.
+ * Rets: 0 on removal or absence; 1 on replacement or error.
+ */
+static int remove_owned(int dir, const char *leaf, const struct stat *owned,
+                        int flags)
+{
+    struct stat current;
+    if (fstatat(dir, leaf, &current, AT_SYMLINK_NOFOLLOW))
+        return errno != ENOENT;
+    return !same_inode(owned, &current) || unlinkat(dir, leaf, flags) != 0;
+}
+
+/* Purpose: Remove the private files and directory created at startup.
+ * Args: none. Rets: 0 on success; 1 on cleanup failure.
+ */
+static int remove_auto_dir(void)
+{
+    int status = 0;
+    if (auto_token >= 0) {
+        struct stat pinned;
+        status = fstat(auto_token, &pinned) != 0 ||
+                 remove_owned(directory, RELAY_KEY, &pinned, 0);
+        close(auto_token);
+        auto_token = -1;
+    }
+    struct stat pinned;
+    status |= !auto_dir_known || directory < 0 || fstat(directory, &pinned) ||
+              !same_inode(&auto_dir_stat, &pinned) ||
+              remove_owned(auto_parent, auto_leaf, &auto_dir_stat,
+                           AT_REMOVEDIR);
+    close(auto_parent);
+    auto_parent = -1;
+    auto_dir_known = 0;
+    return status;
+}
+
+/* Purpose: Close the service and remove its owned endpoint files.
  * Args: none. Rets: 0 on success; 1 on cleanup failure.
  */
 int host_mcp_stop(void)
@@ -64,14 +143,18 @@ int host_mcp_stop(void)
     }
     if (listener >= 0)
         close(listener);
+    if (auto_parent >= 0)
+        status |= remove_auto_dir();
     if (directory >= 0)
         close(directory);
     if (workspace >= 0)
         close(workspace);
     listener = directory = workspace = -1;
+    package_admin = 0;
+    upload_policy = (host_upload_policy){.directory = -1};
     explicit_bzero(server_token, sizeof(server_token));
     if (status)
-        fputs("aishell: cannot remove MCP socket\n", stderr);
+        fputs("aishell: cannot remove MCP endpoint\n", stderr);
     return status;
 }
 
@@ -109,6 +192,46 @@ done:
     return close(fd) ? -1 : status;
 }
 
+/* Purpose: Find the directory path used by a local relay.
+ * Args: path receives up to size bytes, including the terminator.
+ * Rets: Path length, or -1 if unavailable or too long.
+ */
+static ssize_t run_path(char *path, size_t size)
+{
+    char proc[48];
+    int n = snprintf(proc, sizeof(proc), "/proc/self/fd/%d", directory);
+    if (n < 0 || (size_t)n >= sizeof(proc))
+        return -1;
+    ssize_t length = readlink(proc, path, size);
+    if (length < 0 || (size_t)length >= size)
+        return -1;
+    path[length] = '\0';
+    return length;
+}
+
+/* Purpose: Check room for a temporary FD before making a filesystem entry.
+ * Args: fd is a live, borrowed descriptor. Rets: 0 or -1.
+ * Notes: Called on the main thread before workers can open descriptors.
+ */
+static int check_fd_room(int fd)
+{
+    int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    return spare < 0 ? -1 : close(spare);
+}
+
+/* Purpose: Record the socket identity before checking its named entry.
+ * Args: none. Rets: void. On success, stop owns the matching leaf.
+ */
+static void remember_auto_socket(void)
+{
+    int fd = openat(directory, SOCKET_NAME, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    bound = !fstat(fd, &bound_socket) && S_ISSOCK(bound_socket.st_mode) &&
+            bound_socket.st_uid == geteuid();
+    close(fd);
+}
+
 /* Purpose: Bind the fixed leaf relative to the verified directory.
  * Args: none. Rets: 0 or -1; caller cleans up on failure.
  * Notes: Linux has no bindat. Use procfs to anchor pathname resolution.
@@ -117,19 +240,20 @@ done:
 static int bind_listener(void)
 {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
-    char dir_path[48], physical[sizeof(address.sun_path)];
-    int n = snprintf(dir_path, sizeof(dir_path), "/proc/self/fd/%d", directory);
-    if (n < 0 || (size_t)n >= sizeof(dir_path))
-        return -1;
-    ssize_t len = readlink(dir_path, physical, sizeof(physical));
-    if (len < 0 || (size_t)len + sizeof("/" SOCKET_NAME) > sizeof(physical))
-        return -1;
-    n = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", dir_path,
-                 SOCKET_NAME);
+    char physical[sizeof(address.sun_path)];
+    if (auto_parent < 0) {
+        ssize_t len = run_path(physical, sizeof(physical));
+        if (len < 0 || (size_t)len + sizeof("/" SOCKET_NAME) > sizeof(physical))
+            return -1;
+    }
+    int n = snprintf(address.sun_path, sizeof(address.sun_path),
+                     "/proc/self/fd/%d/%s", directory, SOCKET_NAME);
     if (n < 0 || (size_t)n >= sizeof(address.sun_path))
         return -1;
     listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0)
+        return -1;
+    if (auto_parent >= 0 && check_fd_room(listener))
         return -1;
     mode_t mask = umask(0177);
     int status = bind(listener, (struct sockaddr *)&address, sizeof(address));
@@ -138,23 +262,29 @@ static int bind_listener(void)
         return -1;
     /* bind just created this leaf in the owner's private directory.
      * The listener pins the inode until after stop checks its identity. */
-    if (fstatat(directory, SOCKET_NAME, &bound_socket, AT_SYMLINK_NOFOLLOW)) {
-        if (errno != ENOENT)
+    if (auto_parent >= 0)
+        remember_auto_socket();
+    struct stat current;
+    if (fstatat(directory, SOCKET_NAME, &current, AT_SYMLINK_NOFOLLOW)) {
+        if (!bound && errno != ENOENT)
             fputs("aishell: cannot confirm MCP socket cleanup\n", stderr);
         return -1;
     }
-    if (!S_ISSOCK(bound_socket.st_mode) || bound_socket.st_uid != geteuid())
+    if (!S_ISSOCK(current.st_mode) || current.st_uid != geteuid() ||
+        (bound && !same_inode(&bound_socket, &current)))
         return -1;
+    bound_socket = current;
     bound = 1;
     return (bound_socket.st_mode & 07777) == 0600 ? listen(listener, 1) : -1;
 }
 
 /* Purpose: Enable MCP with a private run directory and optional workspace.
  * Args: path selects the run directory; work_path selects the workspace or
- *       is NULL. Both are borrowed local paths.
+ *       is NULL. Both are borrowed local paths. admin enables package writes
+ *       for peers that pass admission on this listener.
  * Rets: shell status.
  */
-static int start(const char *path, const char *work_path)
+static int start(const char *path, const char *work_path, int admin)
 {
     if (listener >= 0) {
         fputs("aishell: MCP service is already on\n", stderr);
@@ -166,11 +296,113 @@ static int start(const char *path, const char *work_path)
         (st.st_mode & 07777) == 0700 && !read_token(directory) &&
         (!work_path || ((workspace = pkg_dir_open(work_path)) >= 0 &&
                         pkg_dirs_disjoint(directory, workspace))) &&
-        !bind_listener())
+        !bind_listener()) {
+        package_admin = admin;
+        if (admin)
+            (void)host_upload_policy_read(&upload_policy, directory);
         return 0;
+    }
     host_mcp_stop();
     fputs("aishell: cannot start MCP service\n", stderr);
     return 1;
+}
+
+/* Purpose: Create a new private directory below an anchored parent.
+ * Args: parent borrows an allowed directory descriptor.
+ * Rets: 0 or -1. On creation, stop owns the directory and parent FD.
+ */
+static int create_auto_dir(int parent)
+{
+    if (check_fd_room(parent))
+        return -1;
+    char path[64];
+    int n = snprintf(path, sizeof(path), "/proc/self/fd/%d/%s", parent,
+                     AUTO_LEAF);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    mode_t mask = umask(0077);
+    char *created = mkdtemp(path);
+    umask(mask);
+    if (!created)
+        return -1;
+    auto_parent = parent;
+    memcpy(auto_leaf, path + n - (sizeof(auto_leaf) - 1), sizeof(auto_leaf));
+    if (fstatat(parent, auto_leaf, &auto_dir_stat, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISDIR(auto_dir_stat.st_mode) || auto_dir_stat.st_uid != geteuid())
+        return -1;
+    auto_dir_known = 1;
+    directory = pkg_child_dir(auto_parent, auto_leaf, 0, 1);
+    if (directory < 0) {
+        /* Pin the entry for cleanup even if an ACL denies an ordinary open.
+         * Stop checks it against the recorded identity before removal. */
+        directory = openat(parent, auto_leaf,
+                           O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        return -1;
+    }
+    struct stat pinned;
+    if (fstat(directory, &pinned) || !same_inode(&auto_dir_stat, &pinned))
+        return -1;
+    return fchmod(directory, 0700);
+}
+
+/* Purpose: Check that the relay can resolve the published directory path.
+ * Args: none. Rets: 0 if the physical path resolves to this run directory.
+ */
+static int check_auto_path(void)
+{
+    char path[PATH_MAX];
+    struct stat current;
+    return run_path(path, sizeof(path)) < 0 || lstat(path, &current) ||
+           !same_inode(&auto_dir_stat, &current) ? -1 : 0;
+}
+
+/* Purpose: Create and retain the identity of the private relay credential.
+ * Args: none. Rets: 0 or -1. Stop owns the file after exclusive creation.
+ */
+static int create_auto_token(void)
+{
+    if (getrandom(server_token, TOKEN_SIZE, GRND_NONBLOCK) != TOKEN_SIZE)
+        return -1;
+    auto_token = openat(directory, RELAY_KEY,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0600);
+    if (auto_token < 0 || fchmod(auto_token, 0600))
+        return -1;
+    size_t used = 0;
+    while (used < TOKEN_SIZE) {
+        ssize_t n = write(auto_token, server_token + used, TOKEN_SIZE - used);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        used += (size_t)n;
+    }
+    return 0;
+}
+
+/* Purpose: Start the default private service with a fresh relay credential.
+ * Args: none. Rets: void. Report failure but preserve the command loop.
+ */
+void host_mcp_start_default(void)
+{
+    uid_t owner = geteuid();
+    if (!owner || listener >= 0)
+        return;
+    const char *path = getenv("TMPDIR");
+    if (!path || !*path)
+        path = getenv("HOME");
+    int parent = path && *path == '/' ? pkg_dir_open(path) : -1;
+    struct stat st;
+    if (parent >= 0 && !fstat(parent, &st) &&
+        (st.st_uid == owner || st.st_uid == 0) &&
+        (!(st.st_mode & 0022) || (st.st_mode & S_ISVTX)) &&
+        !create_auto_dir(parent) && !check_auto_path() &&
+        !create_auto_token() && !bind_listener())
+        return;
+    if (parent >= 0 && auto_parent < 0)
+        close(parent);
+    host_mcp_stop();
+    fputs("aishell: cannot start MCP service\n", stderr);
 }
 
 /* Purpose: Get time for absolute deadlines, independent of wall time.
@@ -294,6 +526,9 @@ static void send_pending(int64_t now)
     if (peer.phase == ACK) {
         const unsigned char ack = 1;
         if (progressed(send(peer.fd, &ack, 1, MSG_NOSIGNAL))) {
+            peer.session.package_admin = package_admin;
+            if (upload_policy.directory >= 0)
+                peer.session.upload_policy = &upload_policy;
             peer.phase = FRAMES;
             peer.handshake_due = now + STEP_MS;
         }
@@ -323,27 +558,68 @@ static int64_t deadline(void)
     return peer.handshake_due;
 }
 
+/* Purpose: Discard an expired upload without closing the MCP connection.
+ * Args: now is monotonic milliseconds. Rets: Next deadline or zero.
+ */
+static int64_t expire_upload(int64_t now)
+{
+    int64_t due = host_upload_deadline(peer.session.upload);
+    if (due && now >= due) {
+        if (host_upload_clear(&peer.session.upload))
+            fputs("aishell: cannot clean MCP upload stage\n", stderr);
+        due = 0;
+    }
+    return due;
+}
+
+static int (*input_tick)(void);
+
+/* Purpose: Install a local maintenance check for the input wait.
+ * Args: tick collects ready work and returns 1 while work remains.
+ * Rets: void. Notes: The check must not block or use stdin.
+ */
+void host_mcp_input_tick(int (*tick)(void)) { input_tick = tick; }
+
 /* Purpose: Serve MCP while the shell waits for its next input byte.
- * Args: none. Rets: 0 for stdin ready or service off, -1 on poll error.
+ * Args: none. Rets: 0 for stdin ready or nothing to service, -1 on error.
  * Notes: Never read stdin here. No MCP work runs in a foreground command.
  */
 int host_mcp_wait(void)
 {
-    while (listener >= 0) {
+    enum { INPUT_TICK_MS = 100 };
+    for (;;) {
+        int pending = input_tick && input_tick();
+        if (listener < 0) {
+            if (!pending)
+                return 0;
+            struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+            int result = poll(&input, 1, INPUT_TICK_MS);
+            if (result > 0)
+                return 0;
+            if (result < 0 && errno != EINTR)
+                return -1;
+            continue;
+        }
         int64_t now = now_ms();
         int64_t due = deadline();
         if (now < 0)
-            break;
+            goto service_error;
         if (due && now >= due) {
             close_peer();
             due = 0;
         }
+        int64_t wake = expire_upload(now);
+        if (due && (!wake || due < wake))
+            wake = due;
         short interest =
             peer.phase == ACK || peer.reply.data ? POLLOUT : POLLIN;
         struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0},
                                {listener, POLLIN, 0},
                                {peer.fd, interest, 0}};
-        int result = poll(fds, 3, due ? (int)(due - now) : -1);
+        int timeout = wake ? (int)(wake - now) : -1;
+        if (pending && (timeout < 0 || timeout > INPUT_TICK_MS))
+            timeout = INPUT_TICK_MS;
+        int result = poll(fds, 3, timeout);
         if (result < 0) {
             if (errno == EINTR)
                 continue;
@@ -351,7 +627,8 @@ int host_mcp_wait(void)
         }
         now = now_ms();
         if (now < 0 || (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)))
-            break;
+            goto service_error;
+        (void)expire_upload(now);
         short events = fds[2].revents;
         if ((due && now >= due) || (events & (POLLERR | POLLNVAL)))
             close_peer();
@@ -367,12 +644,11 @@ int host_mcp_wait(void)
             accept_peer(now);
         if (fds[0].revents)
             return 0;
-    }
-    if (listener >= 0) {
+        continue;
+service_error:
         fputs("aishell: MCP service stopped after an I/O failure\n", stderr);
         host_mcp_stop();
     }
-    return 0;
 }
 
 /* Purpose: Dispatch a local MCP control.
@@ -384,14 +660,27 @@ int host_mcp_control(int argc, char **argv)
     if (strcmp(argv[0], ":mcp"))
         return -1;
     if (argc == 2 && !strcmp(argv[1], "status"))
-        return puts(listener >= 0 ? "mcp: on" : "mcp: off") == EOF ||
+        return puts(listener < 0 ? "mcp: off" :
+                    package_admin ? "mcp: on (package admin)" :
+                                    "mcp: on") == EOF ||
                fflush(stdout) == EOF;
+    if (argc == 2 && !strcmp(argv[1], "endpoint")) {
+        char path[PATH_MAX];
+        if (listener < 0 || run_path(path, sizeof(path)) < 0) {
+            fputs("aishell: no MCP endpoint\n", stderr);
+            return 1;
+        }
+        return puts(path) == EOF || fflush(stdout) == EOF;
+    }
     if (argc == 2 && !strcmp(argv[1], "stop"))
         return host_mcp_stop();
-    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "start"))
-        return start(argv[2], argc == 4 ? argv[3] : NULL);
-    fputs("aishell: use :mcp start RUN_DIR [WORKSPACE], :mcp status, "
-          "or :mcp stop\n",
+    if (argc == 3 || argc == 4) {
+        int admin = !strcmp(argv[1], "start-admin");
+        if (admin || !strcmp(argv[1], "start"))
+            return start(argv[2], argc == 4 ? argv[3] : NULL, admin);
+    }
+    fputs("aishell: use :mcp start|start-admin RUN_DIR [WORKSPACE], "
+          ":mcp status, :mcp endpoint, or :mcp stop\n",
           stderr);
     return 2;
 }

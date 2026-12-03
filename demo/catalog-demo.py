@@ -63,7 +63,7 @@ def main():
                                               dir=temporary)
         space = Path(fixture.name)
         home = space / "home"
-        home.mkdir()
+        home.mkdir(mode=0o700)
         env = {"HOME": str(home), "PATH": "/nonexistent", "LC_ALL": "C"}
 
         def run(label, *args, data=None, status=0, program=host, errors=""):

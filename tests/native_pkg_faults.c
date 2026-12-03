@@ -130,7 +130,7 @@ static int fail(const char *mode)
 ssize_t __wrap_write(int fd, const void *data, size_t size)
 {
     if ((fd_has(fd, "/.tmp-") && fail("payload-write")) ||
-        (fd_has(fd, "/.active/tmp-") && fail("selection-write")))
+        (fd_has(fd, "/.active/.selection-") && fail("selection-write")))
         return -1;
     return __real_write(fd, data, size);
 }
@@ -141,7 +141,7 @@ ssize_t __wrap_write(int fd, const void *data, size_t size)
  */
 int __wrap_fsync(int fd)
 {
-    if (fd_has(fd, "/.active/tmp-") && fail("selection-fsync"))
+    if (fd_has(fd, "/.active/.selection-") && fail("selection-fsync"))
         return -1;
     return __real_fsync(fd);
 }
@@ -152,8 +152,11 @@ int __wrap_fsync(int fd)
  */
 int __wrap_close(int fd)
 {
-    int failed = (fd_has(fd, "/.active/tmp-") && fail("selection-close")) ||
+    int failed = (fd_has(fd, "/.active/.selection-") &&
+                  fail("selection-close")) ||
                  (fd_has(fd, "/.tmp-") && fail("payload-close")) ||
+                 (selected && fd_has(fd, "/hello-0.3.0") &&
+                  fail("published-close")) ||
                  (selected && fd_has(fd, "/.active") &&
                   !fd_has(fd, "/.active/") && fail("post-close"));
     int result = __real_close(fd);

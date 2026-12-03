@@ -173,6 +173,7 @@ static int hello_run(int argc, char **argv)
     }
     if (errors != 0) {
         arg_print_errors(stderr, table[END], "hello");
+        fputs("Try 'hello --help' for usage.\n", stderr);
         status = 2;
         goto done;
     }

@@ -37,6 +37,11 @@ pkg_native_install_status pkg_native_install(const char *source,
                                              pkg_native_release *release,
                                              FILE *errors);
 
+/* Install from a borrowed, pinned source directory. Never load or select. */
+pkg_native_install_status pkg_native_install_fd(int source,
+                                                pkg_native_release *release,
+                                                FILE *errors);
+
 /* Internal CLI seam: source open checks disjointness before root creation.
  * On success the caller owns the descriptor and record. On failure the
  * caller receives neither. The record output must not own an allocation. */
@@ -44,7 +49,8 @@ int pkg_native_source_open(const char *source, pkg_record *record,
                            FILE *errors);
 
 typedef struct {
-    int (*preflight)(const char *path, const pkg_record *record);
+    int (*preflight)(const char *path, const char *root, const char *leaf,
+                     const pkg_record *record, void *context);
     int (*select)(const pkg_record *record, void *context);
     void *context;
     unsigned long *sequence;

@@ -43,7 +43,7 @@ class Loader(SharedPackages):
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.cli('hello').stdout, b'Hello, world!\n')
 
-    def test_install_selects_release_with_long_final_path(self):
+    def long_release_fixture(self):
         home = self.home
         while 4040 - len(os.fsencode(home)) > 201:
             home /= 'd' * 199
@@ -65,6 +65,10 @@ class Loader(SharedPackages):
         root = home / '.mysh/pkgs'
         leaf = name + '-0.2.0'
         self.assertGreaterEqual(len(os.fsencode(root / leaf)), 4096)
+        return source, name, root, leaf
+
+    def test_install_selects_release_with_long_final_path(self):
+        source, name, root, leaf = self.long_release_fixture()
         result = self.cli('pkg', 'install', str(source))
         self.assertEqual(result.stdout, f'Installed {name} 0.2.0\n'.encode())
         self.assertIn(leaf, os.listdir(root))
@@ -75,6 +79,31 @@ class Loader(SharedPackages):
                 self.assertEqual(selected.read(), b'0.2.0')
         finally:
             os.close(fd)
+
+    def test_explicit_remove_hides_live_route_with_long_final_path(self):
+        source, name, root, leaf = self.long_release_fixture()
+        catalog = os.environ['AISHELL_TEST_CATALOG']
+        script = (f':load pkg\npkg install {source}\nhello --name before\n'
+                  f'pkg remove {name}\nhello --name after\n:quit\n')
+        result = subprocess.run(
+            [ROOT / 'build/aishell', '--no-mcp', '--catalog', catalog],
+            input=script, capture_output=True, text=True, cwd=self.base,
+            env=self.env, timeout=10)
+        self.assertIn(f'Installed {name} 0.2.0\n', result.stdout)
+        self.assertIn('Hello, before!\n', result.stdout)
+        self.assertIn(f'Removed {name} (deactivated; immutable versions '
+                      'retained)\n', result.stdout)
+        self.assertEqual(os.listdir(root / '.active'), [])
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with os.fdopen(os.open(f'{leaf}/lib/hello.so', os.O_RDONLY,
+                                   dir_fd=fd), 'rb') as payload:
+                self.assertEqual(payload.read(), (source / 'lib/hello.so').read_bytes())
+        finally:
+            os.close(fd)
+        self.assertNotIn('Hello, after!\n', result.stdout)
+        self.assertIn('hello: unknown command', result.stderr)
+        self.assertEqual(result.returncode, 127, result)
 
     def test_executable_only_package_is_explicitly_rejected(self):
         legacy = ROOT / 'build/legacy-packages/hello-0.1.0'
@@ -121,7 +150,7 @@ class Loader(SharedPackages):
         active.mkdir(parents=True, mode=0o700)
         active.parent.chmod(0o700)
         active.parent.parent.chmod(0o700)
-        unknown = active / f'tmp-{proc.pid}-1'
+        unknown = active / f'.selection-{proc.pid}-1'
         unknown.write_bytes(b'human-owned bytes')
         try:
             out, err = proc.communicate(

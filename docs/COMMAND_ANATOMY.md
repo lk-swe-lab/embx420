@@ -15,7 +15,8 @@ Follow the [workflow](ADDING_COMMANDS.md) before changing commands.
 - `scripts/build_modules.py` derives names/spec symbols from command sources and
   wraps them with `src/module_entry.c`. Its regex recognizes the first matching
   `cmd_spec_t` initializer per `cmd_*.c`, not arbitrary C syntax. Dependency
-  exceptions and hello's package-only selection remain explicit in the builder.
+  exceptions and the separate selection of `hello` and `echo` remain explicit
+  in the builder. `echo` is in the final catalog, not the legacy module set.
   Adding a source does not prove correct dependencies or integration. Before
   compiling, the builder refuses stale/unknown/unsafe output entries; it never
   prunes them. Legacy releases require the source-derived standard module set.

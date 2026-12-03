@@ -1,7 +1,15 @@
 # Empty host and selected packages
 
-`make` builds only `build/aishell`. It does not build or load command packages.
-`make catalog` separately builds the local package collection.
+`make` builds `build/aishell` with the generated BNFC parser. Building it
+requires GNU Make 4.3 or later, BNFC 2.9.6.1, Bison, Flex, and Python 3.
+It does not build or load command packages. `make catalog` builds the local
+package collection separately.
+
+The main parser accepts foreground commands and pipelines, with quotes and
+escapes, `<` for standard input, and `>` for standard output. It does not
+expand `$` or backquotes. Unquoted `&` and `;` are syntax errors. One-shot
+arguments are already split and bypass the parser.
+`build/main` still uses the legacy parser.
 
 ## Human use
 
@@ -113,8 +121,41 @@ error still returns status 2 before any stage starts.
 
 Limits: 32 stages, 256 arguments per stage, 65536 bytes per input line.
 The host discards the rest of an overlong line and reads the next command.
-No redirection, background execution, variables, or full job control is added.
-While a command owns stdin, new input is command data, not a host control.
+Use `cat < 'input file'` to read a regular file on standard input. Put one
+`< FILE` after the arguments of a worker or registered external command.
+In a pipeline, use it only on the first stage. Host controls and legacy
+callbacks do not support `<`. Redirection uses Linux procfs and rejects
+missing or non-regular input before any stage runs. The shell continues to
+read commands from its original standard input.
+Use `echo hello > 'output file'` after loading `echo`. Put one `> FILE`
+after the arguments of a worker or registered external command. In a
+pipeline, use it only on the final stage. Host controls and legacy callbacks
+do not support `>`. Do not put both `<` and `>` on the same stage.
+`>` creates a missing regular file (mode 0666 subject to umask) or truncates
+an existing one in place. It follows symlinks to existing regular files.
+Dangling symlinks, directories, FIFOs, and other special files fail before
+any stage starts. Only the selected stage's stdout goes to the file.
+
+Register `delay=/usr/bin/sleep` and enter `delay 1 &` in the shell loop to
+start a finite external job without waiting. Background stdin is `/dev/null`.
+Stdout and stderr remain inherited. The shell sends best-effort `started`
+and `done` notices to stderr with the same child PID. `done` includes the
+exit status (or 128 plus the signal number). The shell checks for completion
+while it waits for input. A completion does not change the last command status.
+The shell does not wait for a notice to be written. It can drop or truncate
+notices on pipes, terminals, and sockets that cannot accept them immediately.
+It skips notices on other sinks, including regular files. This does not
+change child output or whether the shell collects a child.
+
+There are 16 background slots. If all are in use, another launch fails
+without starting a child. On EOF or `:quit`, the shell stops MCP, then waits
+for any remaining direct children and tries to report their status. Use
+finite commands: there is no shutdown time limit. Background pipelines,
+redirections, native
+commands, and terminal job control are not supported. `&` is local shell
+syntax only. Append redirection (`>>`) and variables are not supported.
+Without `<`, while a foreground command owns stdin, new input is command
+data, not a host control.
 
 INT/QUIT stay blocked during construction and are consumed by the controller.
 Workers use a sticky token and wake descriptor, never `pthread_cancel`.
@@ -126,8 +167,8 @@ mutation are blocked until joins finish. Module handles remain mapped.
 
 Workers need Linux procfs for private standard pipe/device descriptions.
 An inherited standard stream with the wrong access mode fails worker setup.
-The host does not redirect descriptors or change flags. Regular file duplicates
-share the original offsets.
+The host does not replace its own standard descriptors or change their flags.
+Duplicates of inherited regular files share the original offsets.
 Socket-backed standard streams cannot be reopened; worker setup fails safely.
 Cancellation is cooperative. It cannot force trusted code to return, nor place
 a hard time bound on kernel-blocked regular-file I/O. Legacy callbacks retain
@@ -135,10 +176,22 @@ their old signal behavior. This is not descendant-process job control.
 
 ## Local MCP service (Linux laptop)
 
-The service starts off. In the shell loop, use `:mcp start RUN_DIR [WORKSPACE]`,
-`:mcp status`, or `:mcp stop`. These controls cannot run in a pipeline or a
-one-shot command. Quit or close shell input to stop the service. After an
-abrupt exit, use a new run directory; start never replaces an existing entry.
+AiShell starts the private MCP service when it enters the shell loop.
+It uses a new mode-0700 run directory under `TMPDIR`, or under `HOME` if
+`TMPDIR` is unset or empty. Use an absolute path with no symbolic links.
+The parent must be owned by you or root. A group-writable or public
+parent must have its sticky bit set. Do not print the relay credential.
+Use `:mcp endpoint` to get the run directory for the relay.
+
+Use `--no-mcp` to skip automatic start. The service does not start for
+root, one-shot commands, or information flags. If startup fails, AiShell
+reports the error and keeps the command loop available.
+Use `:mcp status` to check the service. Use `:mcp stop`, quit, or close
+shell input to remove the automatic endpoint. An abrupt exit can leave
+an old private directory. The next shell uses a different directory.
+
+For manual start, use `:mcp start RUN_DIR [WORKSPACE]` with the service
+off. MCP controls cannot run in a pipeline or a one-shot command.
 
 Omit `WORKSPACE` to start without one. If given, use an existing readable
 directory with no symbolic links in its path. At startup the service checks
@@ -149,12 +202,12 @@ trees separate while the service is on.
 The service holds the opened directory read-only until stop or exit. Changing
 the shell directory does not change the workspace.
 
-Use a short, existing mode-0700 directory owned by your non-root account.
+For manual start, use an existing mode-0700 directory that you own.
 Create two mode-0600 regular files, `server.token` and `relay.token`, with
 identical 32 random bytes. Use a fresh secret for each run directory. Do not
 print it or pass it as an argument. AiShell binds `mcp.sock` in this directory.
-Run the fixed relay as an MCP stdio server, with `RUN_DIR` as its working
-directory and an absolute path to the script:
+For either method, set the relay's working directory to the run
+directory. Use an absolute path to the script:
 
 ```sh
 /usr/bin/python3 -I /absolute/path/to/scripts/mcp_relay.py
@@ -172,6 +225,28 @@ relative to the workspace and defaults to `.`. The scan counts at most 256
 entries, including hidden and dot entries, plus one check for excess. A scan
 or reply limit error returns no rows.
 
+### Package administration
+
+The automatic listener and `:mcp start` do not allow package changes.
+To opt in, stop the listener and use `:mcp start-admin RUN_DIR [WORKSPACE]`.
+Use a private run directory and fresh credential as above. Every peer that
+passes the UID and credential checks on this listener has package admin
+access. `:mcp status` shows `mcp: on (package admin)`. Stop the listener to
+revoke that access. Use it only with trusted peers and installed packages:
+activation can execute native constructors. There is no sandbox.
+
+Admin peers can call `pkg_activate` and `pkg_deactivate`. Both take only
+`name` and `version` strings. Activation selects an installed release and
+makes its CLI commands available. Existing MCP tool exposure rules still
+apply. Deactivation clears the matching selection and hides its routes. It
+does not delete package files or unload native code. Use `tools/list` again
+on the same connection; AiShell does not send tool-list change notifications.
+
+Results include `status`, `committed`, and `restart_required`. A replacement
+that needs a restart returns `restart_required` without committing. If the
+result says `committed_with_error`, the change took effect despite a cleanup
+error. Inspect the state before retrying a call with an uncertain outcome.
+
 With a compatible package, `:load hello` exposes `hello` on the next
 discovery request. Its optional `name` string comes from the same Argtable
 definition as CLI help. CLI and MCP use the same greeting function.
@@ -187,3 +262,46 @@ service; these limits do not interrupt that work.
 Run `make test-mcp-transport` for the local suite. With SDK 2.0.0 already
 installed, run `make test-mcp-sdk MCP_PYTHON=/path/to/python`. No test installs
 the SDK or changes client configuration.
+
+## Trusted package upload over MCP
+
+The laptop host links OpenSSL `libcrypto` for streaming SHA-256. The legacy
+shell and C relay do not link it. Board compatibility is not verified.
+
+Use an owner-only run directory with `:mcp start-admin DIR`. Before start,
+put the trusted bundle digest in `DIR/upload.sha256` as 64 lowercase hex
+characters plus LF, mode 0600. Read-only and unapproved admin listeners
+have no upload tools. Stop and start to change the approval. Approve only
+native code you trust; the digest is not a signature or a sandbox.
+Keep the run directory outside `$HOME/.mysh/pkgs`. If the host cannot
+verify this separation, it does not enable uploads.
+
+Hash the bundle files in ascending ASCII path order. For each file, hash the
+relative path, LF, decimal byte size, LF, and the raw file bytes, in that
+order. Include `pkg.json` and exactly the files it owns. No archive, links,
+absolute paths, or empty files. At most 16 files and 2 MiB in total. Paths
+have at most 128 bytes and four components. MCP frames still have a 4096-byte
+limit; declarations must fit one frame.
+
+- `pkg_upload_begin(files)` takes ordered `{path, size}` entries and returns
+  `upload_id`. Only one upload can be staged per listener.
+- `pkg_upload_chunk(upload_id, file_id, offset, data)` appends 1–1024 bytes
+  of lowercase hex data. File IDs are zero-based inventory indices. Send
+  every file in order with exact byte offsets; repeated offsets are rejected.
+- `pkg_upload_finish(upload_id)` checks the digest and native bundle data.
+  It does not run code or write to the package store. Only `bin/<command>`
+  files listed in the approved native manifest get mode 0700. Other files
+  keep mode 0600. The peer does not send modes.
+- `pkg_install(upload_id)` consumes a finished upload. It publishes an
+  immutable retained release, not a selection or route. Check `committed`
+  even if the reply reports an error. Do not replay an ambiguous call;
+  reconnect and check `pkg_list`. Explicit `pkg_activate` can run trusted
+  native constructors before its ABI checks; neither upload nor install does.
+- `pkg_upload_abort(upload_id)` discards staging. Disconnect, orderly stop,
+  or the 60-second absolute upload deadline also discards it. A failed begin
+  removes its stage only if the host can verify its identity. After a crash,
+  no upload resumes. With the old host stopped, inspect and remove any stale
+  socket or `.mcp-upload` from the private run directory before reuse.
+
+The store, run directory, and approval are under the local owner's control.
+The service does not protect against changes by that same OS user.

@@ -81,7 +81,7 @@ pkg_record_status pkg_native_record(int fd, pkg_record *record, int managed,
  *       budget is optional.
  * Rets: Present, absent, invalid data or operational failure.
  */
-static pkg_selection_status selection_read(int active, const char *name,
+static pkg_selection_read_status selection_read(int active, const char *name,
                                            char **output,
                                            pkg_scan_budget *budget)
 {
@@ -109,7 +109,7 @@ static pkg_selection_status selection_read(int active, const char *name,
  * Args: active is borrowed; name is validated; output receives owned text.
  * Rets: Present, absent, invalid data or operational failure.
  */
-pkg_selection_status pkg_selection_read(int active, const char *name,
+pkg_selection_read_status pkg_selection_read(int active, const char *name,
                                         char **output)
 {
     return selection_read(active, name, output, NULL);
@@ -180,7 +180,7 @@ int pkg_inventory_walk_budget(const char *name, pkg_inventory_sink sink,
                          record.version);
                 if (!strcmp(expected, entry->d_name)) {
                     char *selected = NULL;
-                    pkg_selection_status state = PKG_SELECTION_ABSENT;
+                    pkg_selection_read_status state = PKG_SELECTION_ABSENT;
                     if (budget && pkg_scan_take(budget, &budget->rows, 1)) {
                         scan_failed = 1;
                     } else if (active >= 0) {

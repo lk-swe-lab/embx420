@@ -2,13 +2,29 @@
 #include "shell.h"              /* Command loop and dispatch. */
 #include "host_catalog.h"       /* Data-only discovery and explicit loading. */
 #include "host_mcp_transport.h" /* Local MCP service. */
+#include "host_nl.h"             /* Optional laptop proposals. */
 #include "module_runtime.h"     /* Explicit session policy. */
 #include "host_pkg_list.h"      /* Native list provider registration. */
+#include "host_pkg_selection.h" /* CLI selection provider registration. */
 #include "host_pipeline.h"      /* New-host-only execution. */
+#include "host_execute.h"       /* Background collection and shutdown. */
 #include <stdio.h>              /* fputs, stderr. */
 #include <string.h>             /* strcmp. */
 #include <fcntl.h>              /* fcntl, F_GETFD. */
 #include <signal.h>             /* sigaction, sigemptyset, SIGCHLD, SIG_DFL. */
+#include <stdlib.h>             /* atexit. */
+#include <unistd.h>             /* getpid, pid_t. */
+
+static pid_t cleanup_owner;
+
+/* Purpose: Clean up if normal process exit bypasses the loop return.
+ * Args: none. Rets: void; preserve the process exit status.
+ */
+static void cleanup_mcp_at_exit(void)
+{
+    if (cleanup_owner == getpid())
+        (void)host_mcp_stop();
+}
 
 /* Purpose: Start an empty host and apply only explicit session selections.
  * Args: argc/argv borrow process arguments.
@@ -20,7 +36,7 @@ int main(int argc, char **argv)
         if (fcntl(fd, F_GETFD) < 0)
             goto syntax;
     const char *catalog = NULL;
-    int action = 0, command = argc;
+    int action = 0, command = argc, no_mcp = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--catalog") || !strcmp(argv[i], "--load") ||
             !strcmp(argv[i], "--external")) {
@@ -31,6 +47,8 @@ int main(int argc, char **argv)
                     goto syntax;
                 catalog = argv[i];
             }
+        } else if (!strcmp(argv[i], "--no-mcp")) {
+            no_mcp = 1;
         } else if (!strcmp(argv[i], "--available-json") ||
                    !strcmp(argv[i], "--loaded-json") ||
                    !strcmp(argv[i], "--help")) {
@@ -55,6 +73,7 @@ int main(int argc, char **argv)
     }
     module_runtime_set_explicit(1);
     host_pkg_list_enable();
+    host_pkg_selection_enable();
     shell_enable_execution(host_execution_dispatch, host_pipeline_line);
     if (host_catalog_init(catalog))
         return 1;
@@ -74,9 +93,23 @@ int main(int argc, char **argv)
     if (action == 2)
         return host_catalog_list(1, 1);
     if (command == argc) {
+        if (atexit(cleanup_mcp_at_exit)) {
+            fputs("aishell: cannot register MCP cleanup\n", stderr);
+            return 1;
+        }
+        cleanup_owner = getpid();
         shell_enable_control(host_mcp_control);
+        host_mcp_input_tick(host_background_poll);
+        if (!no_mcp)
+            host_mcp_start_default();
+#ifdef AISHELL_HAS_NL
+        int status = shell_loop_propose(HOST_LINE, host_mcp_wait, host_nl_input);
+#else
         int status = shell_loop_wait(HOST_LINE, host_mcp_wait);
+#endif
         int cleanup = host_mcp_stop();
+        cleanup_owner = 0;
+        host_background_drain();
         return status ? status : cleanup;
     }
     int stop;

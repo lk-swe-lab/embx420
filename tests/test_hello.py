@@ -129,6 +129,13 @@ class HelloTests(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.assertTrue(result.stderr)
 
+    def test_unknown_option_points_to_help(self):
+        result = invoke("--unknown")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"--unknown", result.stderr)
+        self.assertIn(b"hello --help", result.stderr, "HELLO_RECOVERY_HINT")
+
     def test_output_failure(self):
         if not Path("/dev/full").exists():
             self.skipTest("/dev/full is not available")

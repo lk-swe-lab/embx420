@@ -9,6 +9,9 @@ int shell_dispatch(int argc, char **argv, int *stop, int previous_status);
 int shell_loop(void);
 int shell_loop_bounded(size_t limit);
 int shell_loop_wait(size_t limit, int (*wait_input)(void));
+int shell_loop_propose(size_t limit, int (*wait_input)(void),
+                       int (*propose)(char *, int *));
+int shell_confirm_proposal(const char *proposal);
 void shell_enable_control(int (*control)(int, char **));
 void shell_enable_execution(int (*command)(int, char **, int *),
                             int (*line)(char *, int *, int));

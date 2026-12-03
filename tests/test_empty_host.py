@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,16 +19,9 @@ class EmptyHost(unittest.TestCase):
         if selected:
             cls.program = Path(selected).absolute()
             return
-        sources = ['main.c', 'shell.c', 'shell_input.c', 'module_runtime.c',
-                   'host_pipeline.c', 'host_execute.c', 'host_pkg_list.c',
-                   'pkg_inventory.c', 'pkg_list.c', 'host_mcp_transport.c',
-                   'host_mcp.c']
-        if (ROOT / 'src/host_catalog.c').exists():
-            sources += ['host_catalog.c', 'pkg_store.c', 'pkg_fs.c',
-                        'pkg_schema.c', 'pkg_json.c', 'module_usage.c']
-        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-pthread', '-Isrc',
-                        *['src/' + s for s in sources], '-ldl',
-                        '-o', str(cls.program)], cwd=ROOT, check=True)
+        # Use the release build rules but no catalog beside the test binary.
+        subprocess.run(['make', 'build/aishell'], cwd=ROOT, check=True)
+        shutil.copy2(ROOT / 'build/aishell', cls.program)
 
     @classmethod
     def tearDownClass(cls):
@@ -267,7 +261,8 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
 ''')
         sources = ['module_pkg.c', 'cmd_metadata.c', 'module_usage.c',
                    'pkg_store.c', 'pkg_fs.c', 'pkg_json.c', 'pkg_schema.c',
-                   'pkg_inventory.c', 'pkg_list.c', 'pkg_native.c']
+                   'pkg_inventory.c', 'pkg_list.c', 'pkg_native.c',
+                   'pkg_selection_core.c']
         subprocess.run(['cc', '-shared', '-fPIC', '-fvisibility=hidden',
                         '-Isrc', '-Ibuild/module-deps/argtable3/include',
                         str(source), *['src/' + s for s in sources],

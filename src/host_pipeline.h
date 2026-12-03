@@ -1,3 +1,7 @@
+/* Summary: Define the pipeline plan, its limits, and its entry points.
+ * Purpose: Share the checked command stages with the code that runs them.
+ */
+
 #ifndef HOST_PIPELINE_H
 #define HOST_PIPELINE_H
 #include "execution_abi.h" /* aishell_worker_v1. */
@@ -11,6 +15,8 @@ typedef struct {
 } host_command;
 typedef struct {
     int count;
+    const char *input_path;
+    const char *output_path;
     host_command commands[HOST_STAGES];
 } host_pipeline;
 

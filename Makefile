@@ -21,6 +21,26 @@ CLANG_TIDY_CHECKS = -*,clang-analyzer-*,-clang-analyzer-security.insecureAPI.Dep
 .PHONY: all test test-cat test-cat-impl test-head test-head-impl test-tail test-tail-impl lint format-check format clean
 all: build/aishell
 
+.PHONY: week3 test-week3
+week3: build/week3/mysh
+
+WEEK3_SOURCES = src/week3_main.c src/cmd_cd.c src/cmd_pwd.c src/cmd_lines.c src/cmd_echo.c
+WEEK3_HEADERS = src/cmd_spec.h src/cmd_cd.h src/cmd_pwd.h src/cmd_lines.h src/cmd_echo.h src/execution_abi.h
+WEEK3_CC = $(CC) $(CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS) $(LDFLAGS) -pthread
+
+build/week3/mysh: $(WEEK3_SOURCES) $(WEEK3_HEADERS) Makefile
+	mkdir -p $(@D)
+	$(WEEK3_CC) -o $@ $(filter %.c,$^) $(ARGTABLE3_LDLIBS) $(LDLIBS)
+
+build/week3/probe/mysh: $(WEEK3_SOURCES) $(WEEK3_HEADERS) tests/week3_argv_probe.c Makefile
+	mkdir -p $(@D)
+	$(WEEK3_CC) -DAISHELL_WEEK3_TEST_PROBE -o $@ $(filter %.c,$^) $(ARGTABLE3_LDLIBS) $(LDLIBS)
+
+test-week3: week3 build/week3/probe/mysh
+	python3 -B tests/test_week3.py -v
+
+test: test-week3
+
 $(HELP_EXPORT_TARGETS): $(HELP_EXPORT_SRC) src/cmd_metadata.h
 
 .PHONY: legacy-all
@@ -88,13 +108,14 @@ PKG_HEADERS = src/cmd_pkg.h src/pkg_store.h src/pkg_fs.h src/pkg_json.h src/pkg_
 HOST_LIST_SOURCES = src/host_pkg_list.c src/pkg_inventory.c src/pkg_list.c
 HOST_LIST_HEADERS = src/host_pkg_list.h src/pkg_inventory.h
 WORKER_SOURCES = src/host_pipeline.c src/host_execute.c
-MCP_SOURCES = src/host_mcp_transport.c src/host_mcp.c
-MCP_HEADERS = src/host_mcp_transport.h src/host_mcp.h
+MCP_SOURCES = src/host_mcp_transport.c src/host_mcp.c src/host_upload.c
+MCP_HEADERS = src/host_mcp_transport.h src/host_mcp.h src/host_upload.h
+MCP_LDLIBS ?= -lcrypto
 HOST_SOURCES = src/shell.c src/shell_input.c src/module_runtime.c src/host_catalog.c src/module_usage.c src/pkg_store.c src/pkg_fs.c src/pkg_json.c src/pkg_schema.c
 HOST_HEADERS = src/host_pipeline.h src/execution_abi.h src/host_execute.h src/shell.h src/registry.h src/module_abi.h src/pkg_list.h src/module_runtime.h src/cmd_spec.h src/host_catalog.h src/module_usage.h src/pkg_record.h src/pkg_store.h src/pkg_fs.h src/pkg_json.h src/pkg_schema.h src/cmd_ls.h
 HOST_FLAGS = -ffunction-sections -fdata-sections -Wl,--gc-sections
 HOST_HEADERS += src/mcp_text_abi.h
-CATALOG_VERSION ?= 0.4.24
+CATALOG_VERSION ?= 0.4.26
 CATALOG_OUTPUT ?= build/catalog-$(CATALOG_VERSION)
 CATALOG_FILE = $(abspath $(CATALOG_OUTPUT))/catalog.json
 
@@ -102,40 +123,90 @@ build/modules/.stamp: $(wildcard src/*.c src/*.h) scripts/build_modules.py scrip
 	CC='$(CC)' CPPFLAGS='$(CPPFLAGS)' CFLAGS='$(CFLAGS)' LDFLAGS='$(LDFLAGS)' ARGTABLE3_CPPFLAGS='$(ARGTABLE3_CPPFLAGS)' ARGTABLE3_LDLIBS='$(ARGTABLE3_LDLIBS)' python3 scripts/build_modules.py
 	touch $@
 
+HOST_SELECTION_SOURCES = src/host_pkg_selection.c src/pkg_selection_core.c \
+                         src/pkg_native.c $(HELP_EXPORT_SRC)
+HOST_SELECTION_HEADERS = src/host_pkg_selection.h src/pkg_selection_core.h \
+                         src/pkg_native.h src/cmd_metadata.h
+BNFC ?= bnfc
+BISON ?= bison
+FLEX ?= flex
+HOST_BNFC = build/bnfc
+HOST_BNFC_STEMS = Absyn Lexer Parser
+HOST_BNFC_OBJECTS = $(addprefix $(HOST_BNFC)/,$(addsuffix .o,$(HOST_BNFC_STEMS)))
+HOST_BNFC_ASAN = $(HOST_BNFC_OBJECTS:.o=-asan.o)
+HOST_BNFC_OUTPUTS = $(addprefix $(HOST_BNFC)/,Absyn.c Absyn.h Parser.h Grammar.y Grammar.l)
+HOST_BNFC_CFLAGS = $(CPPFLAGS) $(CFLAGS) -D_POSIX_C_SOURCE=200809L \
+                   -ffunction-sections -fdata-sections \
+                   -Wno-unused-parameter -Wno-sign-conversion
+
+$(HOST_BNFC_OUTPUTS) &: grammar/Grammar.cf scripts/prepare_host_parser.py Makefile
+	$(BNFC) --c -o $(HOST_BNFC) $<
+	python3 scripts/prepare_host_parser.py $(HOST_BNFC)
+
+$(HOST_BNFC)/Parser.c $(HOST_BNFC)/Bison.h &: $(HOST_BNFC)/Grammar.y
+	cd $(HOST_BNFC) && $(BISON) -pgrammar_ -o Parser.c Grammar.y
+
+$(HOST_BNFC)/Lexer.c: $(HOST_BNFC)/Grammar.l
+	$(FLEX) -Pgrammar_ -o$@ $<
+
+$(HOST_BNFC)/%.o: $(HOST_BNFC)/%.c $(HOST_BNFC)/Absyn.h $(HOST_BNFC)/Bison.h
+	$(CC) $(HOST_BNFC_CFLAGS) -c $< -o $@
+
+$(HOST_BNFC)/%-asan.o: $(HOST_BNFC)/%.c $(HOST_BNFC)/Absyn.h $(HOST_BNFC)/Bison.h
+	$(CC) $(HOST_BNFC_CFLAGS) $(AISHELL_SANITIZERS) -c $< -o $@
+
 AISHELL_SOURCES = src/main.c $(HOST_SOURCES) $(HOST_LIST_SOURCES) \
-                  $(WORKER_SOURCES) $(MCP_SOURCES)
-AISHELL_HEADERS = $(HOST_HEADERS) $(HOST_LIST_HEADERS) $(MCP_HEADERS)
-AISHELL_CC = $(CC) $(CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) -pthread
+                  $(WORKER_SOURCES) $(MCP_SOURCES) $(HOST_SELECTION_SOURCES) \
+                  src/host_nl.c
+AISHELL_HEADERS = $(HOST_HEADERS) $(HOST_LIST_HEADERS) $(MCP_HEADERS) \
+                  $(HOST_SELECTION_HEADERS) src/host_nl.h $(HOST_BNFC)/Parser.h
+AISHELL_CC = $(CC) $(CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) -pthread \
+             -DAISHELL_MAIN_BNFC -I$(HOST_BNFC)
 AISHELL_SANITIZERS = -fsanitize=address,undefined \
                      -fno-omit-frame-pointer -no-pie
 
-build/aishell: $(AISHELL_SOURCES) $(AISHELL_HEADERS) Makefile | build
+build/aishell: $(AISHELL_SOURCES) $(AISHELL_HEADERS) $(HOST_BNFC_OBJECTS) Makefile | build
 	$(AISHELL_CC) -fvisibility=hidden $(LDFLAGS) \
-	    -o $@ $(AISHELL_SOURCES) -ldl $(LDLIBS)
+	    -o $@ $(AISHELL_SOURCES) $(HOST_BNFC_OBJECTS) -ldl $(MCP_LDLIBS) $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
-build/aishell-fault: $(AISHELL_SOURCES) $(AISHELL_HEADERS) \
+build/aishell-fault: $(AISHELL_SOURCES) $(AISHELL_HEADERS) $(HOST_BNFC_OBJECTS) \
                     tests/worker_faults.c Makefile | build
 	$(AISHELL_CC) -fvisibility=hidden $(LDFLAGS) -o $@ \
-	    $(AISHELL_SOURCES) tests/worker_faults.c $(WORKER_FAULT_WRAPS) \
-	    -ldl $(LDLIBS)
+	    $(AISHELL_SOURCES) $(HOST_BNFC_OBJECTS) tests/worker_faults.c $(WORKER_FAULT_WRAPS) \
+	    -ldl $(MCP_LDLIBS) $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
-build/aishell-asan: $(AISHELL_SOURCES) $(AISHELL_HEADERS) Makefile | build
-	$(AISHELL_CC) $(AISHELL_SANITIZERS) -o $@ $(AISHELL_SOURCES) -ldl $(LDLIBS)
+build/aishell-asan: $(AISHELL_SOURCES) $(AISHELL_HEADERS) $(HOST_BNFC_ASAN) Makefile | build
+	$(AISHELL_CC) $(AISHELL_SANITIZERS) -o $@ $(AISHELL_SOURCES) $(HOST_BNFC_ASAN) -ldl $(MCP_LDLIBS) $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
-build/aishell-fault-asan: $(AISHELL_SOURCES) $(AISHELL_HEADERS) \
+build/aishell-fault-asan: $(AISHELL_SOURCES) $(AISHELL_HEADERS) $(HOST_BNFC_ASAN) \
                          tests/worker_faults.c Makefile | build
-	$(AISHELL_CC) $(AISHELL_SANITIZERS) -o $@ $(AISHELL_SOURCES) \
-	    tests/worker_faults.c $(WORKER_FAULT_WRAPS) -ldl $(LDLIBS)
+	$(AISHELL_CC) $(AISHELL_SANITIZERS) -o $@ $(AISHELL_SOURCES) $(HOST_BNFC_ASAN) \
+	    tests/worker_faults.c $(WORKER_FAULT_WRAPS) -ldl $(MCP_LDLIBS) $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
 WORKER_FAULT_WRAPS = -Wl,--wrap=pipe2,--wrap=pthread_create \
                     -Wl,--wrap=pthread_join,--wrap=posix_spawn,--wrap=waitpid \
-                    -Wl,--wrap=realloc,--wrap=listen,--wrap=fstatat
+                    -Wl,--wrap=realloc,--wrap=listen,--wrap=fstatat \
+                    -Wl,--wrap=write,--wrap=renameat2,--wrap=close \
+                    -Wl,--wrap=openat,--wrap=fstat,--wrap=host_mcp_wait \
+                    -Wl,--wrap=fprintf
 
 .PHONY: sanitize-workers
 sanitize-workers: build/aishell-asan build/aishell-fault-asan
 	ASAN_OPTIONS=detect_leaks=1 AISHELL_TEST_PROGRAM='$(abspath build/aishell-asan)' AISHELL_FAULT_PROGRAM='$(abspath build/aishell-fault-asan)' AISHELL_TEST_MODULE_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' python3 tests/test_worker_host.py -v
 
-.PHONY: test-workers
+.PHONY: test-workers test-host-bnfc sanitize-host-bnfc
+test: test-host-bnfc
+
+test-host-bnfc: build/aishell
+	python3 -B tests/test_parser_baseline.py -v
+	python3 -B -m unittest discover -s tests -p test_host_bnfc.py -v
+
+sanitize-host-bnfc: build/aishell-asan
+	ASAN_OPTIONS=detect_leaks=1 AISHELL_TEST_PROGRAM=build/aishell-asan \
+	    python3 -B tests/test_parser_baseline.py -v
+	ASAN_OPTIONS=detect_leaks=1 AISHELL_TEST_PROGRAM=build/aishell-asan \
+	    python3 -B -m unittest discover -s tests -p test_host_bnfc.py -v
+
 test-workers: build/aishell build/aishell-fault
 	python3 tests/test_worker_host.py -v
 
@@ -244,8 +315,8 @@ test: build/touch build/test_touch_module build/mkdir build/test_mkdir_module bu
 	python3 tests/test_touch.py ./build/touch
 	./build/test_touch_module
 
-lint:
-	$(CLANG_TIDY) --checks='$(CLANG_TIDY_CHECKS)' --warnings-as-errors='*' $(C_SOURCES) -- -Isrc $(CPPFLAGS) $(CUNIT_CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS)
+lint: $(HOST_BNFC)/Parser.h
+	$(CLANG_TIDY) --checks='$(CLANG_TIDY_CHECKS)' --warnings-as-errors='*' $(C_SOURCES) -- -Isrc -I$(HOST_BNFC) $(CPPFLAGS) $(CUNIT_CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS)
 
 format-check:
 	$(CLANG_FORMAT) --dry-run --Werror $(C_FILES)
@@ -265,7 +336,23 @@ build/test_package_shell_module: tests/test_package_shell_module.c $(HOST_SOURCE
 test-pkg-native: package-hello build/pkg-tests/native build/main
 	python3 tests/test_pkg_native.py -v
 
-test: test-pkg-native
+test: test-pkg-native test-pkg-selection
+
+.PHONY: test-pkg-selection
+
+test-pkg-selection: package-hello build/pkg-tests/native build/pkg-tests/selection catalog
+	AISHELL_TEST_CATALOG='$(CATALOG_FILE)' python3 -B tests/test_pkg_selection.py -v
+
+PKG_SELECTION_TEST_SOURCES = tests/pkg_selection_driver.c $(HOST_SOURCES) \
+                             src/pkg_inventory.c $(HOST_SELECTION_SOURCES)
+PKG_SELECTION_TEST_HEADERS = $(HOST_HEADERS) $(PKG_NATIVE_TEST_HEADERS) \
+                             $(HOST_SELECTION_HEADERS)
+
+build/pkg-tests/selection: $(PKG_SELECTION_TEST_SOURCES) $(PKG_SELECTION_TEST_HEADERS) Makefile | build
+	mkdir -p build/pkg-tests
+	$(CC) $(CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) $(LDFLAGS) \
+	    -Isrc -o $@ $(filter %.c,$^) -Wl,--wrap=renameat,--wrap=close,--wrap=dlopen \
+	    -ldl $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
 PKG_NATIVE_TEST_SOURCES = tests/pkg_native_driver.c src/pkg_native.c \
                           src/pkg_inventory.c \
@@ -277,11 +364,11 @@ build/pkg-tests/native: $(PKG_NATIVE_TEST_SOURCES) $(PKG_NATIVE_TEST_HEADERS) Ma
 	mkdir -p build/pkg-tests
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ $(PKG_NATIVE_TEST_SOURCES) $(LDLIBS)
 
-test-package-shell: build/main build/test_package_shell_module package-hello package-hello-legacy
+test-package-shell: build/main build/test_package_shell_module package-hello package-hello-legacy build/aishell catalog
 	python3 tests/test_package_shell.py ./build/main
 	python3 tests/test_modules.py
-	python3 tests/test_loader.py
-	python3 tests/test_native_transactions.py
+	AISHELL_TEST_CATALOG='$(CATALOG_FILE)' python3 tests/test_loader.py
+	AISHELL_TEST_CATALOG='$(CATALOG_FILE)' python3 tests/test_native_transactions.py
 
 PKG_TEST_WRAPS = -Wl,--wrap=openat,--wrap=close,--wrap=read,--wrap=__read_chk,--wrap=write,--wrap=renameat2,--wrap=unlinkat,--wrap=malloc,--wrap=calloc,--wrap=strdup,--wrap=arg_lit0,--wrap=arg_parse
 
@@ -349,7 +436,10 @@ test-package: package-hello package-hello-legacy build/test_metadata
 
 # Host and package catalog are separate artifacts.
 .PHONY: catalog catalog-path release-shell test-host test-shell-release
-catalog: build/modules/.stamp build/example-modules/hello.so
+build/catalog-modules/echo.so: src/cmd_echo.c src/cmd_echo.h src/cmd_spec.h src/cmd_lines.c src/cmd_lines.h src/module_entry.c src/module_abi.h src/pkg_list.h src/execution_abi.h scripts/build_modules.py scripts/build_package.py Makefile | build
+	CC='$(CC)' CPPFLAGS='$(CPPFLAGS)' CFLAGS='$(CFLAGS)' LDFLAGS='$(LDFLAGS)' ARGTABLE3_CPPFLAGS='$(ARGTABLE3_CPPFLAGS)' ARGTABLE3_LDLIBS='$(ARGTABLE3_LDLIBS)' python3 scripts/build_modules.py --catalog-only --output build/catalog-modules
+
+catalog: build/modules/.stamp build/example-modules/hello.so build/catalog-modules/echo.so
 	python3 scripts/build_catalog.py --version $(CATALOG_VERSION) --output $(CATALOG_OUTPUT)
 
 catalog-path:
@@ -357,6 +447,15 @@ catalog-path:
 
 release-shell: build/aishell
 	python3 scripts/build_host_release.py
+
+.PHONY: test-echo
+build/test_echo_sigpipe: tests/echo_sigpipe.c src/cmd_echo.c src/cmd_echo.h src/cmd_spec.h src/execution_abi.h Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -pthread -UNDEBUG -Isrc -o $@ $(filter %.c,$^) $(LDLIBS)
+
+test-echo: week3 build/aishell build/main build/test_echo_sigpipe catalog
+	AISHELL_TEST_CATALOG='$(CATALOG_FILE)' python3 -B tests/test_echo.py -v
+
+test: test-echo
 
 test-host: build/aishell catalog
 	python3 tests/test_empty_host.py
@@ -378,21 +477,24 @@ build/pkg-tests/list: tests/pkg_list_driver.c $(HOST_SOURCES) $(HOST_LIST_SOURCE
 test-pkg-list: build/aishell build/pkg-tests/list catalog
 	AISHELL_TEST_CATALOG='$(CATALOG_FILE)' python3 tests/test_pkg_list.py -v
 
-MCP_TEST_INPUTS = tests/mcp_protocol_driver.c src/host_mcp.c \
-                  $(HOST_SOURCES) $(HOST_LIST_SOURCES)
-MCP_TEST_HEADERS = src/host_mcp.h $(HOST_HEADERS) $(HOST_LIST_HEADERS)
+MCP_TEST_INPUTS = tests/mcp_protocol_driver.c src/host_mcp.c src/host_upload.c \
+                  $(HOST_SOURCES) $(HOST_LIST_SOURCES) $(HOST_SELECTION_SOURCES)
+MCP_TEST_HEADERS = src/host_mcp.h src/host_upload.h $(HOST_HEADERS) $(HOST_LIST_HEADERS) \
+                   $(HOST_SELECTION_HEADERS)
 MCP_TEST_WRAP = -Wl,--wrap=pkg_root_open_existing,--wrap=pkg_list_run_bounded \
                 -Wl,--wrap=malloc,--wrap=calloc
 MCP_SANITIZERS = -fsanitize=address,undefined -fno-omit-frame-pointer \
                  -fno-sanitize-recover=all -no-pie
 
 build/test-mcp: $(MCP_TEST_INPUTS) $(MCP_TEST_HEADERS) Makefile | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) $(LDFLAGS) -Isrc -o $@ \
-	    $(MCP_TEST_INPUTS) $(MCP_TEST_WRAP) -ldl $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) \
+	    $(LDFLAGS) -Isrc -o $@ $(MCP_TEST_INPUTS) $(MCP_TEST_WRAP) \
+	    -ldl $(MCP_LDLIBS) $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
 build/test-mcp-asan: $(MCP_TEST_INPUTS) $(MCP_TEST_HEADERS) Makefile | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) $(LDFLAGS) $(MCP_SANITIZERS) \
-	    -Isrc -o $@ $(MCP_TEST_INPUTS) $(MCP_TEST_WRAP) -ldl $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) \
+	    $(LDFLAGS) $(MCP_SANITIZERS) -Isrc -o $@ $(MCP_TEST_INPUTS) \
+	    $(MCP_TEST_WRAP) -ldl $(MCP_LDLIBS) $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
 .PHONY: test-mcp sanitize-mcp
 test-mcp: build/test-mcp
@@ -406,6 +508,8 @@ MCP_TRANSPORT_TEST = -B -m unittest discover -s tests \
                      -p test_mcp_transport.py -v
 .PHONY: test-mcp-transport sanitize-mcp-transport test-mcp-sdk
 MCP_TEST_CATALOG = AISHELL_TEST_CATALOG='$(CATALOG_FILE)'
+test-mcp-transport sanitize-mcp-transport: build/pkg-tests/native
+
 test-mcp-transport: build/aishell build/aishell-fault catalog
 	$(MCP_TEST_CATALOG) AISHELL_TEST_MCP_SDK=0 \
 	    AISHELL_FAULT_PROGRAM=build/aishell-fault python3 $(MCP_TRANSPORT_TEST)
@@ -416,11 +520,46 @@ sanitize-mcp-transport: build/aishell-asan build/aishell-fault-asan catalog
 	    AISHELL_FAULT_PROGRAM=build/aishell-fault-asan \
 	    python3 $(MCP_TRANSPORT_TEST)
 
-test-mcp-sdk: build/aishell catalog
+test-mcp-sdk: build/aishell build/mcp-relay build/pkg-tests/native catalog
 	$(MCP_TEST_CATALOG) AISHELL_TEST_MCP_SDK=1 $(MCP_PYTHON) \
 	    $(MCP_TRANSPORT_TEST) -k sdk
 
-test: test-host test-workers test-pkg-list test-mcp test-mcp-transport
+.PHONY: test-mcp-relay sanitize-mcp-relay
+build/mcp-relay: src/mcp_relay.c Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+
+build/mcp-relay-asan: src/mcp_relay.c Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(MCP_SANITIZERS) -o $@ $< $(LDLIBS)
+
+build/test-mcp-relay-drain: tests/test_mcp_relay_drain.c src/mcp_relay.c Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Wl,--wrap=poll -o $@ $< $(LDLIBS)
+
+build/test-mcp-relay-drain-asan: tests/test_mcp_relay_drain.c src/mcp_relay.c Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(MCP_SANITIZERS) \
+	    -Wl,--wrap=poll -o $@ $< $(LDLIBS)
+
+test-mcp-relay: build/mcp-relay build/test-mcp-relay-drain build/aishell catalog
+	./build/test-mcp-relay-drain
+	$(MCP_TEST_CATALOG) python3 -B tests/test_mcp_relay.py -v
+
+sanitize-mcp-relay: build/mcp-relay-asan build/test-mcp-relay-drain-asan \
+                    build/aishell-asan catalog
+	ASAN_OPTIONS=detect_leaks=1 ./build/test-mcp-relay-drain-asan
+	$(MCP_TEST_CATALOG) ASAN_OPTIONS=detect_leaks=1 \
+	    AISHELL_TEST_RELAY=build/mcp-relay-asan \
+	    AISHELL_TEST_PROGRAM=build/aishell-asan python3 -B tests/test_mcp_relay.py -v
+
+.PHONY: test-nl sanitize-nl
+test-nl: build/aishell catalog
+	$(MCP_TEST_CATALOG) python3 -B tests/nl_stub_acceptance.py -v
+	python3 -B tests/test_parser_baseline.py -v
+
+sanitize-nl: build/aishell-asan catalog
+	$(MCP_TEST_CATALOG) ASAN_OPTIONS=detect_leaks=1 \
+	    AISHELL_TEST_PROGRAM=build/aishell-asan \
+	    python3 -B tests/nl_stub_acceptance.py -v
+
+test: test-host test-workers test-pkg-list test-mcp test-mcp-transport test-nl
 
 test-shell-release: build/main package-hello
 	python3 tests/test_shell_release.py
@@ -430,8 +569,11 @@ build:
 	mkdir -p $@
 
 clean:
+	$(RM) -r build/bnfc
+	$(RM) build/mcp-relay build/mcp-relay-asan
+	$(RM) build/test-mcp-relay-drain build/test-mcp-relay-drain-asan
 	$(RM) build/test-mcp build/test-mcp-asan
-	$(RM) build/aishell build/modules/.stamp build/example-modules/hello.so
+	$(RM) build/aishell build/modules/.stamp build/example-modules/hello.so build/catalog-modules/echo.so
 	$(RM) build/test_package_shell_module build/pkg-tests/list build/pkg-tests/pkg build/pkg-tests/openat build/pkg-tests/module build/pkg-tests/json build/pkg-tests/json-sanitize
 	$(RM) build/hello build/export-hello build/test_metadata build/test_hello_module
 	$(RM) build/mv build/test_mv_module build/cmd_mv_test.o

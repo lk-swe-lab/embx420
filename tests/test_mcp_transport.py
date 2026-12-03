@@ -1,4 +1,6 @@
 """Test the real AiShell loop with a disposable laptop endpoint."""
+import errno
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -6,8 +8,10 @@ import pty
 import resource
 from pathlib import Path
 import select
+import shutil
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -48,20 +52,25 @@ class Transport(unittest.TestCase):
                     'LC_ALL': 'C'}
         if 'ASAN_OPTIONS' in os.environ:
             self.env['ASAN_OPTIONS'] = os.environ['ASAN_OPTIONS']
-        self.host = [PROGRAM]
+        self.host = [PROGRAM, '--no-mcp']
+
+    def fault_host(self):
+        path = Path(os.environ['AISHELL_FAULT_PROGRAM']).resolve()
+        return [path, '--no-mcp']
 
     def start_host(self, stdin=subprocess.PIPE):
         self.child = subprocess.Popen(self.host, stdin=stdin, bufsize=0,
                                       stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE,
                                       cwd=self.run_dir, env=self.env)
-        self.addCleanup(self.reap)
+        self.addCleanup(self.reap, self.child)
 
-    def reap(self):
-        if self.child.poll() is None:
-            self.child.kill()
-        self.child.communicate(timeout=5)
-        for stream in (self.child.stdin, self.child.stdout, self.child.stderr):
+    def reap(self, child=None):
+        child = self.child if child is None else child
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)
+        for stream in (child.stdin, child.stdout, child.stderr):
             if stream is not None:
                 stream.close()
 
@@ -115,6 +124,492 @@ class Transport(unittest.TestCase):
         except ConnectionResetError:
             pass  # Linux may reset if there were unread bytes.
 
+    def upload_bundle(self):
+        catalog = Path(os.environ['AISHELL_TEST_CATALOG']).resolve()
+        entry = next(p for p in json.loads(catalog.read_bytes())['packages']
+                     if p['name'] == 'hello')
+        directory = catalog.parent / entry['path']
+        files = [(p.relative_to(directory).as_posix(), p.read_bytes())
+                 for p in sorted(directory.rglob('*')) if p.is_file()]
+        return entry['version'], dict(sorted(files))
+
+    def approve_upload(self, files):
+        digest = hashlib.sha256()
+        for path, data in files.items():
+            digest.update(f'{path}\n{len(data)}\n'.encode() + data)
+        approval = self.run_dir / 'upload.sha256'
+        approval.write_text(digest.hexdigest() + '\n')
+        approval.chmod(0o600)
+
+    def start_upload_admin(self):
+        self.start_host()
+        self.local(b':mcp start-admin .\n:mcp status\n')
+        self.output(b'mcp: on (package admin)\n')
+
+    def upload_rpc(self, peer, reader, tool, **arguments):
+        reply = self.rpc(peer, reader, 'tools/call', name=tool,
+                         arguments=arguments)
+        self.assertIn('result', reply)
+        return reply['result']['structuredContent']
+
+    def upload_inventory(self, files):
+        return [{'path': path, 'size': len(data)}
+                for path, data in files.items()]
+
+    def upload_chunks(self, files, ident):
+        for index, data in enumerate(files.values()):
+            for offset in range(0, len(data), 1024):
+                yield dict(upload_id=ident, file_id=index, offset=offset,
+                           data=data[offset:offset + 1024].hex())
+
+    def test_upload_install_does_not_activate(self):
+        version, files = self.upload_bundle()
+        self.approve_upload(files)
+        self.start_upload_admin()
+        store = self.run_dir / '.mysh/pkgs'
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            def call(tool, **args):
+                return self.upload_rpc(peer, reader, tool, **args)
+
+            listing = self.rpc(peer, reader, 'tools/list')['result']['tools']
+            self.assertIn('pkg_upload_begin', {t['name'] for t in listing})
+            begin = call('pkg_upload_begin', files=self.upload_inventory(files))
+            self.assertEqual(begin['status'], 'ok')
+            ident = begin['upload_id']
+            for chunk in self.upload_chunks(files, ident):
+                self.assertEqual(call('pkg_upload_chunk', **chunk)['status'],
+                                 'ok')
+            self.assertEqual(call('pkg_upload_finish', upload_id=ident)
+                             ['status'], 'ok')
+            self.assertFalse(store.exists())
+            result = call('pkg_install', upload_id=ident)
+            self.assertEqual(result, {'status': 'ok', 'committed': True,
+                                      'name': 'hello', 'version': version})
+            for path, data in files.items():
+                self.assertEqual((store / f'hello-{version}' / path)
+                                 .read_bytes(), data)
+            self.assertFalse((store / '.active').exists())
+            listing = self.rpc(peer, reader, 'tools/list')['result']['tools']
+            self.assertNotIn('hello', {t['name'] for t in listing})
+
+    def test_upload_preserves_only_declared_command_executables(self):
+        home = self.root / 'home'
+        store = home / '.mysh/pkgs'
+        for directory in (home, store.parent, store):
+            directory.mkdir(mode=0o700)
+        self.env['HOME'] = str(home)
+        version, files = self.upload_bundle()
+        manifest = json.loads(files['pkg.json'])
+        files.update({'bin/hello': b'wrapper fixture\n',
+                      'bin/support': b'ordinary payload\n'})
+        manifest['files'] = sorted(set(files) - {'pkg.json'})
+        files['pkg.json'] = json.dumps(manifest).encode()
+        files = dict(sorted(files.items()))
+        self.approve_upload(files)
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            def call(tool, **args):
+                return self.upload_rpc(peer, reader, tool, **args)
+
+            begin = call('pkg_upload_begin', files=self.upload_inventory(files))
+            self.assertEqual(begin['status'], 'ok')
+            ident = begin['upload_id']
+            for chunk in self.upload_chunks(files, ident):
+                self.assertEqual(call('pkg_upload_chunk', **chunk)['status'],
+                                 'ok')
+            self.assertEqual(call('pkg_upload_finish', upload_id=ident)
+                             ['status'], 'ok')
+            self.assertEqual(list(store.iterdir()), [])
+            staged = self.run_dir / '.mcp-upload/bin'
+            self.assertEqual(stat.S_IMODE((staged / 'hello').stat().st_mode),
+                             0o700)
+            self.assertEqual(stat.S_IMODE((staged / 'support').stat().st_mode),
+                             0o600)
+            self.assertEqual(call('pkg_install', upload_id=ident),
+                             {'status': 'ok', 'committed': True,
+                              'name': 'hello', 'version': version})
+        release = store / f'hello-{version}'
+        for name, mode in [('bin/hello', 0o700), ('bin/support', 0o600)]:
+            self.assertEqual((release / name).read_bytes(), files[name])
+            self.assertEqual(stat.S_IMODE((release / name).stat().st_mode),
+                             mode)
+        self.assertFalse((release.parent / '.active').exists())
+
+    def test_upload_policy_excludes_run_directory_inside_store(self):
+        home = self.run_dir
+        store = home / '.mysh/pkgs'
+        store.parent.mkdir(mode=0o700)
+        store.mkdir(mode=0o700)
+        self.run_dir = store / 'run'
+        self.run_dir.mkdir(mode=0o700)
+        self.endpoint = self.run_dir / 'mcp.sock'
+        shutil.copy2(self.token, self.run_dir / self.token.name)
+        self.approve_upload({'pkg.json': b'{}'})
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            tools = self.rpc(peer, reader, 'tools/list')['result']['tools']
+            names = {tool['name'] for tool in tools}
+            self.assertIn('pkg_activate', names)
+            self.assertNotIn('pkg_upload_begin', names)
+            self.assertNotIn('pkg_install', names)
+        self.assertEqual(set(store.iterdir()), {self.run_dir})
+
+    def test_upload_requires_private_local_approval_and_admin(self):
+        _, files = self.upload_bundle()
+        self.approve_upload(files)
+        self.start_host()
+        self.start_service()
+        for listener in ('read-only', 'unsafe-approval'):
+            if listener == 'unsafe-approval':
+                (self.run_dir / 'upload.sha256').chmod(0o644)
+                self.local(b':mcp stop\n:mcp start-admin .\n:mcp status\n')
+                self.output(b'mcp: on (package admin)\n')
+            with self.admit() as peer, peer.makefile('rb') as reader:
+                self.ready(peer, reader)
+                listing = self.rpc(peer, reader, 'tools/list')['result']
+                self.assertNotIn('pkg_install', {t['name'] for t in
+                                                 listing['tools']})
+                reply = self.rpc(peer, reader, 'tools/call',
+                                 name='pkg_upload_begin',
+                                 arguments={'files': self.upload_inventory(files)})
+                self.assertEqual(reply['error']['code'], -32602)
+        self.assertFalse((self.run_dir / '.mcp-upload').exists())
+
+    def test_upload_rejects_invalid_inventory_and_preserves_offset(self):
+        files = {'pkg.json': b'xyz'}
+        self.approve_upload(files)
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            def call(tool, **args):
+                return self.upload_rpc(peer, reader, tool, **args)
+
+            good = self.upload_inventory(files)
+            for inventory in ([], good + good,
+                              [{'path': '../bad', 'size': 1}] + good,
+                              [{'path': '/tmp/bad', 'size': 1}] + good,
+                              [{'path': 'a/b/c/d/e', 'size': 1}] + good,
+                              [{'path': 'a', 'size': 1},
+                               {'path': 'a/b', 'size': 1}] + good,
+                              [{'path': 'a', 'size': 2097152}] + good,
+                              self.upload_inventory({f'f{i:02}': b'x'
+                                                     for i in range(16)}) + good):
+                self.assertEqual(call('pkg_upload_begin', files=inventory)
+                                 ['status'], 'invalid_request')
+                self.assertFalse((self.run_dir / '.mcp-upload').exists())
+            ident = call('pkg_upload_begin', files=good)['upload_id']
+            self.assertEqual(call('pkg_upload_begin', files=good)['status'],
+                             'busy')
+            for tool in ('pkg_install', 'pkg_upload_finish'):
+                self.assertEqual(call(tool, upload_id=ident)['status'],
+                                 'incomplete')
+            args = dict(upload_id=ident, file_id=0, offset=0, data='78')
+            for bad in (dict(args, offset=1), dict(args, file_id=1)):
+                self.assertEqual(call('pkg_upload_chunk', **bad)['status'],
+                                 'wrong_offset')
+            for bad in (dict(args, data='x0'), dict(args, data='78' * 1025),
+                        dict(args, data='78' * 4), dict(args, path='local')):
+                self.assertEqual(call('pkg_upload_chunk', **bad)['status'],
+                                 'invalid_request')
+            self.assertEqual(call('pkg_upload_chunk', **args)['status'], 'ok')
+            self.assertEqual(call('pkg_upload_chunk', **args)['status'],
+                             'wrong_offset')
+            stage = self.run_dir / '.mcp-upload'
+            self.assertEqual((stage / 'pkg.json').read_bytes(), b'x')
+            self.assertEqual(call('pkg_upload_abort', upload_id=ident)
+                             ['status'], 'ok')
+            self.assertFalse(stage.exists())
+
+    def test_upload_rejects_digest_mismatch_and_invalid_bundle(self):
+        files = {'pkg.json': b'not JSON'}
+        self.approve_upload(files)
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            for payload, status in ((b'wrong JS', 'digest_mismatch'),
+                                    (b'not JSON', 'invalid_bundle')):
+                ident = self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                        files=self.upload_inventory(files))['upload_id']
+                self.assertEqual(self.upload_rpc(
+                    peer, reader, 'pkg_upload_chunk', upload_id=ident,
+                    file_id=0, offset=0, data=payload.hex())['status'], 'ok')
+                self.assertEqual(self.upload_rpc(peer, reader, 'pkg_upload_finish',
+                                                 upload_id=ident)['status'], status)
+                self.assertFalse((self.run_dir / '.mcp-upload').exists())
+                self.assertFalse((self.run_dir / '.mysh').exists())
+                self.assertEqual(self.upload_rpc(peer, reader, 'pkg_install',
+                                                 upload_id=ident)['status'],
+                                 'unknown_upload')
+
+    def test_upload_disconnect_discards_partial_files_and_id(self):
+        _, files = self.upload_bundle()
+        self.approve_upload(files)
+        self.start_upload_admin()
+        stage = self.run_dir / '.mcp-upload'
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            ident = self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                    files=self.upload_inventory(files))['upload_id']
+            first = next(self.upload_chunks(files, ident))
+            self.assertEqual(self.upload_rpc(peer, reader, 'pkg_upload_chunk',
+                                             **first)['status'], 'ok')
+            self.assertTrue(stage.is_dir())
+        for _ in range(100):
+            if not stage.exists():
+                break
+            time.sleep(0.01)
+        self.assertFalse(stage.exists())
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            self.assertEqual(self.upload_rpc(peer, reader, 'pkg_upload_finish',
+                                             upload_id=ident)['status'],
+                             'unknown_upload')
+            self.assertNotEqual(self.upload_rpc(
+                peer, reader, 'pkg_upload_begin',
+                files=self.upload_inventory(files))['upload_id'], ident)
+
+    def check_upload_begin_recovery(self, fault):
+        self.host = self.fault_host()
+        self.env['AISHELL_FAULT'] = fault
+        files = {'pkg.json': b'{}'}
+        self.approve_upload(files)
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            def begin():
+                return self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                       files=self.upload_inventory(files))
+
+            self.assertEqual(begin(), {'status': 'io_error', 'committed': False})
+            self.assertFalse((self.run_dir / '.mcp-upload').exists())
+            resumed = begin()
+            self.assertEqual(resumed['status'], 'ok')
+            self.assertEqual(self.upload_rpc(
+                peer, reader, 'pkg_upload_abort', upload_id=resumed['upload_id']
+            )['status'], 'ok')
+            self.assertFalse((self.run_dir / '.mcp-upload').exists())
+            self.assertFalse((self.run_dir / '.mysh').exists())
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the fault host')
+    def test_upload_rolls_back_after_stage_stat_error(self):
+        self.check_upload_begin_recovery('mcp-upload-stage-stat')
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the fault host')
+    def test_upload_rolls_back_after_pin_open_error(self):
+        self.check_upload_begin_recovery('mcp-upload-pin-open')
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the fault host')
+    def test_upload_rolls_back_after_pin_stat_error(self):
+        self.check_upload_begin_recovery('mcp-upload-pin-stat')
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the fault host')
+    def test_upload_leaves_stage_when_identity_is_unknown(self):
+        self.host = self.fault_host()
+        self.env['AISHELL_FAULT'] = 'mcp-upload-no-identity'
+        files = {'pkg.json': b'{}'}
+        self.approve_upload(files)
+        self.start_upload_admin()
+        stage = self.run_dir / '.mcp-upload'
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            for _ in range(2):
+                reply = self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                        files=self.upload_inventory(files))
+                self.assertEqual(reply, {'status': 'io_error',
+                                         'committed': False})
+                self.assertEqual(list(stage.iterdir()), [])
+        self.assertFalse((self.run_dir / '.mysh').exists())
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the fault host')
+    def test_upload_cleans_partial_stage_on_enospc(self):
+        files = {'pkg.json': b'not JSON'}
+        self.approve_upload(files)
+        self.host = self.fault_host()
+        self.env['AISHELL_FAULT'] = 'mcp-upload-enospc'
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            begin = self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                    files=self.upload_inventory(files))
+            ident = begin['upload_id']
+            reply = self.upload_rpc(peer, reader, 'pkg_upload_chunk',
+                                    **next(self.upload_chunks(files, ident)))
+            self.assertEqual(reply, {'status': 'io_error', 'committed': False})
+            self.assertFalse((self.run_dir / '.mcp-upload').exists())
+            self.assertFalse((self.run_dir / '.mysh').exists())
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the fault host')
+    def test_upload_install_reports_postcommit_close_error(self):
+        version, files = self.upload_bundle()
+        self.approve_upload(files)
+        self.host = self.fault_host()
+        self.env['AISHELL_FAULT'] = 'mcp-install-postcommit'
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            def call(tool, **args):
+                return self.upload_rpc(peer, reader, tool, **args)
+
+            ident = call('pkg_upload_begin', files=self.upload_inventory(files))[
+                'upload_id']
+            for args in self.upload_chunks(files, ident):
+                self.assertEqual(call('pkg_upload_chunk', **args)['status'], 'ok')
+            self.assertEqual(call('pkg_upload_finish', upload_id=ident)['status'],
+                             'ok')
+            self.assertEqual(call('pkg_install', upload_id=ident), {
+                'status': 'committed_with_error', 'committed': True,
+                'name': 'hello', 'version': version})
+            self.assertEqual(call('pkg_install', upload_id=ident)['status'],
+                             'unknown_upload')
+        self.assertFalse((self.run_dir / '.mcp-upload').exists())
+        store = self.run_dir / '.mysh/pkgs'
+        self.assertFalse((store / '.active').exists())
+        self.assertEqual((store / f'hello-{version}/lib/hello.so').read_bytes(),
+                         files['lib/hello.so'])
+
+    @unittest.skipUnless(os.getenv('AISHELL_TEST_UPLOAD_EXPIRY') == '1',
+                         'opt-in real upload expiry check (60 seconds)')
+    def test_upload_expiry_discards_stage_without_disconnect(self):
+        files = {'pkg.json': b'x'}
+        self.approve_upload(files)
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            begin = self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                    files=self.upload_inventory(files))
+            stage = self.run_dir / '.mcp-upload'
+            self.assertTrue(stage.exists())
+            until = time.monotonic() + 65
+            while stage.exists() and time.monotonic() < until:
+                time.sleep(0.1)
+            self.assertFalse(stage.exists())
+            self.assertEqual(self.upload_rpc(peer, reader, 'pkg_install',
+                                             upload_id=begin['upload_id'])['status'],
+                             'unknown_upload')
+            self.assertEqual(self.rpc(peer, reader, 'ping')['result'], {})
+
+    def test_upload_crash_requires_local_cleanup_and_never_replays(self):
+        files = {'pkg.json': b'xyz'}
+        self.approve_upload(files)
+        self.start_upload_admin()
+        stage = self.run_dir / '.mcp-upload'
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            begin = self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                    files=self.upload_inventory(files))
+            ident = begin['upload_id']
+            chunk = dict(upload_id=ident, file_id=0, offset=0, data='78')
+            self.assertEqual(self.upload_rpc(peer, reader, 'pkg_upload_chunk',
+                                             **chunk)['status'], 'ok')
+            self.child.kill()
+            self.child.wait(timeout=5)
+        self.endpoint.unlink()  # Local operator removes the leftover socket.
+        self.start_upload_admin()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            self.assertEqual(self.upload_rpc(peer, reader, 'pkg_install',
+                                             upload_id=ident)['status'],
+                             'unknown_upload')
+            self.assertEqual(self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                             files=self.upload_inventory(files))
+                             ['status'], 'io_error')
+            self.assertEqual((stage / 'pkg.json').read_bytes(), b'x')
+            self.assertFalse((self.run_dir / '.mysh').exists())
+            shutil.rmtree(stage)  # Local operator inspects and removes it.
+            self.assertEqual(self.upload_rpc(peer, reader, 'pkg_upload_begin',
+                                             files=self.upload_inventory(files))
+                             ['status'], 'ok')
+
+    def test_read_only_listener_rejects_package_admin_calls(self):
+        _, version, release = self.install_catalog_hello()
+        self.start_host()
+        self.start_service()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            listing = self.rpc(peer, reader, 'tools/list')['result']['tools']
+            self.assertEqual([tool['name'] for tool in listing], ['pkg_list'])
+            identity = {'name': 'hello', 'version': version}
+            for name in ('pkg_activate', 'pkg_deactivate'):
+                result = self.rpc(peer, reader, 'tools/call', name=name,
+                                  arguments=identity, _meta={'admin': True})
+                self.assertEqual(result['error']['code'], -32602)
+        self.assertFalse((release.parent / '.active').exists())
+
+    def test_admin_admission_and_closed_request_schema(self):
+        _, version, release = self.install_catalog_hello()
+        self.start_host()
+        self.local(b':mcp start-admin .\n:mcp status\n')
+        self.output(b'mcp: on (package admin)\n')
+        identity = {'name': 'hello', 'version': version}
+        with self.connect() as peer:
+            wrong_key = bytes([self.key[0] ^ 1]) + self.key[1:]
+            peer.sendall(wrong_key + request('initialize', 1, **INIT) +
+                         request('notifications/initialized') +
+                         request('tools/call', 2, name='pkg_activate',
+                                 arguments=identity))
+            self.assert_closed(peer.recv)
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            result = self.rpc(peer, reader, 'tools/call', name='pkg_activate',
+                              arguments=identity)
+            self.assertEqual(result['error']['code'], -32002)
+            self.ready(peer, reader)
+            peer.sendall(request('tools/call', name='pkg_activate',
+                                 arguments=identity))
+            listing = self.rpc(peer, reader, 'tools/list')['result']['tools']
+            self.assertNotIn('hello', {tool['name'] for tool in listing})
+            for arguments in ({}, {'name': 'hello'}, dict(identity, version=7),
+                              dict(identity, path='/not-a-package'),
+                              dict(identity, expose=True)):
+                for name in ('pkg_activate', 'pkg_deactivate'):
+                    result = self.rpc(peer, reader, 'tools/call', name=name,
+                                      arguments=arguments)
+                    self.assertEqual(result['error']['code'], -32602)
+            result = self.rpc(peer, reader, 'tools/call', name='pkg_activate',
+                              arguments=dict(identity, name='../hello'))
+            self.assertEqual(result['result']['structuredContent'], {
+                'status': 'invalid_request', 'committed': False,
+                'restart_required': False,
+            })
+        self.assertFalse((release.parent / '.active').exists())
+        self.local(b':mcp stop\n')
+        self.start_service()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            result = self.rpc(peer, reader, 'tools/call', name='pkg_activate',
+                              arguments=identity)
+            self.assertEqual(result['error']['code'], -32602)
+        self.assertFalse((release.parent / '.active').exists())
+
+    def test_admin_activation_preserves_catalog_route_on_restart_required(self):
+        _, version, release = self.install_catalog_hello()
+        self.ls_catalog()
+        self.host.extend(['--load', 'hello'])
+        self.start_host()
+        self.local(b':mcp start-admin .\n:mcp status\n')
+        self.output(b'mcp: on (package admin)\n')
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            result = self.rpc(peer, reader, 'tools/call', name='pkg_activate',
+                              arguments={'name': 'hello', 'version': version})
+            self.assertTrue(result['result']['isError'])
+            self.assertEqual(result['result']['structuredContent'], {
+                'status': 'restart_required', 'committed': False,
+                'restart_required': True,
+            })
+            result = self.rpc(peer, reader, 'tools/call', name='hello')
+            self.assertEqual(result['result']['content'][0]['text'],
+                             'Hello, world!\n')
+        self.assertFalse((release.parent / '.active').exists())
+
     def test_loaded_hello_uses_generated_input_schema(self):
         self.ls_catalog()
         self.start_host()
@@ -150,6 +645,165 @@ class Transport(unittest.TestCase):
             self.local(b':quit\n')
             self.assertEqual(self.child.wait(timeout=5), 0)
 
+    def install_catalog_hello(self):
+        catalog = Path(os.environ['AISHELL_TEST_CATALOG']).resolve()
+        entry = next(p for p in json.loads(catalog.read_bytes())['packages']
+                     if p['name'] == 'hello')
+        version = entry['version']
+        store = self.run_dir / '.mysh/pkgs'
+        release = store / f'hello-{version}'
+        result = subprocess.run(
+            [ROOT / 'build/pkg-tests/native', 'install',
+             catalog.parent / entry['path']], cwd=self.run_dir, env=self.env,
+            capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout,
+                         f'installed hello {version} {release}\n'.encode())
+        self.assertFalse((store / '.active').exists())
+        return catalog, version, release
+
+    def test_nl_catalog_matches_read_only_mcp_across_route_changes(self):
+        catalog, version, _ = self.install_catalog_hello()
+        helper = self.run_dir / 'helper'
+        helper.write_text(f'#!{sys.executable}\n'
+                          'import sys\nfrom pathlib import Path\n'
+                          "Path('snapshot').write_bytes(sys.stdin.buffer.read())\n"
+                          "print('{\"name\":\"pkg_list\",\"arguments\":{}}')\n")
+        helper.chmod(0o700)
+        self.env['BNF_NL_HELPER'] = str(helper)
+        self.host.extend(['--catalog', str(catalog), '--load', 'ls',
+                          '--external', 'print=/usr/bin/printf'])
+        self.start_host()
+        (self.root / 'workspace').mkdir(mode=0o700)
+        self.local(b':mcp start-admin . ../workspace\n:mcp status\n')
+        self.output(b'mcp: on (package admin)\n')
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            identity = dict(name='hello', version=version)
+            for action, expected in [(None, {'pkg_list', 'list_files'}),
+                                     ('pkg_activate', {'pkg_list', 'list_files', 'hello'}),
+                                     ('pkg_deactivate', {'pkg_list', 'list_files'})]:
+                with self.subTest(action=action):
+                    if action:
+                        reply = self.rpc(peer, reader, 'tools/call', name=action,
+                                         arguments=identity)
+                        self.assertEqual(reply['result']['structuredContent']['status'], 'ok')
+                    tools = self.rpc(peer, reader, 'tools/list')['result']['tools']
+                    self.assertIn('pkg_activate', {tool['name'] for tool in tools})
+                    ordinary = [tool for tool in tools if tool['name'] in expected]
+                    self.assertEqual({tool['name'] for tool in ordinary}, expected)
+                    self.local(b"@catalog\nno\nprint 'next\\n'\n")
+                    self.output(b'next\n')
+                    snapshot = json.loads((self.run_dir / 'snapshot').read_bytes())
+                    self.assertEqual(snapshot, {'tools': ordinary})
+            reply = self.rpc(peer, reader, 'tools/call', name='@',
+                             arguments={'query': 'catalog'})
+            self.assertEqual(reply['error']['code'], -32602)
+
+    def test_exact_installed_use_survives_rejected_names(self):
+        catalog, version, release = self.install_catalog_hello()
+        # Rejected names must not consume the 64 observed session slots.
+        rejected = ''.join(f'pkg use absent-{i} {version}\n' for i in range(64))
+        script = (rejected + f'pkg use hello {version}\n'
+                  'hello --name Ada\n:quit\n')
+        result = self.run_local('--catalog', catalog, '--load', 'pkg',
+                                data=script.encode())
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout,
+                         f'Selected hello {version}\nHello, Ada!\n'.encode())
+        selection = release.parent / '.active/hello'
+        self.assertEqual(selection.read_text(), version)
+
+    def test_exact_installed_use_survives_failed_installs(self):
+        catalog, version, release = self.install_catalog_hello()
+        fields = (('pkg.json', 'name'), ('metadata/commands.json', 'package'))
+        commands = []
+        for i in range(64):
+            source = self.root / f'bad-{i}'
+            shutil.copytree(release, source)
+            (source / 'lib/hello.so').write_bytes(b'not an ELF object')
+            for filename, key in fields:
+                path = source / filename
+                obj = json.loads(path.read_bytes())
+                obj[key] = f'bad-{i}'
+                path.write_text(json.dumps(obj))
+            commands.append(f'pkg install {source}\n')
+        commands.append(f'pkg use hello {version}\nhello --name Ada\n:quit\n')
+        result = self.run_local('--catalog', catalog, '--load', 'pkg',
+                                data=''.join(commands).encode())
+        self.assertEqual(result.stderr.count(b'install rejected'), 64, result)
+        self.assertEqual(result.stderr.count(b'file too short'), 64, result)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout,
+                         f'Selected hello {version}\nHello, Ada!\n'.encode())
+
+    def test_exact_installed_selection_controls_live_mcp_hello(self):
+        catalog, version, release = self.install_catalog_hello()
+        selection = release.parent / '.active/hello'
+
+        def payload():
+            return {path.relative_to(release): path.read_bytes()
+                    for path in release.rglob('*') if path.is_file()}
+
+        original = payload()
+        self.auto_host('--catalog', catalog, '--load', 'pkg')
+        run_dir = self.auto_endpoint()
+        self.endpoint = run_dir / 'mcp.sock'
+        self.key = (run_dir / 'relay.token').read_bytes()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+
+            def tools():
+                return self.rpc(peer, reader, 'tools/list')['result']['tools']
+
+            def hello():
+                return self.rpc(peer, reader, 'tools/call', name='hello',
+                                arguments={'name': 'Ada'})
+
+            unselected = tools()
+            self.assertEqual([tool['name'] for tool in unselected],
+                             ['pkg_list'])
+            self.assertIn('error', hello())
+
+            self.local(f'pkg use hello {version}\n:mcp status\n'.encode())
+            self.output(f'Selected hello {version}\n'.encode())
+            self.output(b'mcp: on\n')
+            self.assertEqual(selection.read_text(), version)
+            selected = selection.stat()
+            available = tools()
+            self.assertEqual({tool['name'] for tool in available},
+                             {'pkg_list', 'hello'})
+            greeting = hello()['result']
+            self.assertFalse(greeting.get('isError', False))
+            self.assertEqual(greeting['content'][0]['text'], 'Hello, Ada!\n')
+
+            missing = '99.0.0' if version != '99.0.0' else '99.0.1'
+            self.local(f'pkg use hello {missing}\n:mcp status\n'.encode())
+            self.output(b'mcp: on\n')
+            self.assertEqual(selection.read_text(), version)
+            after = selection.stat()
+            self.assertEqual(after.st_ino, selected.st_ino)
+            self.assertEqual(after.st_ctime_ns, selected.st_ctime_ns)
+            self.assertEqual(tools(), available)
+            self.assertEqual(hello()['result'], greeting)
+
+            self.local(b'pkg remove hello\n:mcp status\n')
+            self.output(b'Removed hello (deactivated; '
+                        b'immutable versions retained)\n')
+            self.output(b'mcp: on\n')
+            self.assertFalse(selection.exists())
+            self.assertEqual(payload(), original)
+            self.assertEqual(tools(), unselected)
+            self.assertIn('error', hello())
+
+        self.local(b'hello\n:quit\n')
+        out, err = self.child.communicate(timeout=5)
+        self.assertEqual(self.child.returncode, 127, err)
+        self.assertEqual(out, b'')
+        self.assertIn(b'pkg: selection rejected', err)
+        self.assertIn(b'hello: unknown command', err)
+        self.assertFalse(run_dir.exists())
+
     def run_local(self, *args, data=b''):
         return subprocess.run([*self.host, *args], input=data,
                               capture_output=True, cwd=self.run_dir,
@@ -168,9 +822,187 @@ class Transport(unittest.TestCase):
                 flags.append(int(line.split()[1], 8))
         return flags
 
-    def test_local_status_defaults_to_off(self):
+    def auto_host(self, *args):
+        self.host = [PROGRAM, *args]
+        self.env['TMPDIR'] = str(self.root)
+        self.start_host()
+
+    def auto_endpoint(self, parent=None):
+        self.local(b':mcp status\n:mcp endpoint\n')
+        self.output(b'mcp: on\n')
+        stream = self.child.stdout
+        self.assertTrue(select.select([stream], [], [], 5)[0])
+        run_dir = Path(os.fsdecode(stream.readline().rstrip(b'\n')))
+        self.assertEqual(run_dir.parent, parent or self.root)
+        self.assertEqual(run_dir.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(run_dir.stat().st_uid, os.geteuid())
+        sock = (run_dir / 'mcp.sock').lstat()
+        self.assertTrue(stat.S_ISSOCK(sock.st_mode))
+        self.assertEqual(stat.S_IMODE(sock.st_mode), 0o600)
+        info = (run_dir / 'relay.token').lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+        self.assertEqual(info.st_size, 32)
+        return run_dir
+
+    def test_default_listener_starts_without_manual_provisioning(self):
+        self.auto_host()
+        run_dir = self.auto_endpoint()
+        self.local(b':mcp stop\n:mcp status\n')
+        self.output(b'mcp: off\n')
+        self.assertFalse(run_dir.exists())
+
+    def test_default_listener_is_removed_on_eof(self):
+        self.auto_host()
+        run_dir = self.auto_endpoint()
+        self.child.stdin.close()
+        self.child.stdin = None
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(run_dir.exists())
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the test-linked fault host')
+    def test_default_listener_is_removed_on_direct_process_exit(self):
+        self.host = self.fault_host()[:1]
+        self.env.update(TMPDIR=str(self.root), AISHELL_FAULT='mcp-process-exit')
+        self.start_host()
+        deadline = time.monotonic() + 5
+        while True:
+            live = [p for p in self.root.glob('am-*/mcp.sock') if p.is_socket()]
+            if live:
+                break
+            self.assertIsNone(self.child.poll(), 'host exited before bind')
+            self.assertLess(time.monotonic(), deadline, 'no active listener')
+            time.sleep(0.01)
+        self.assertEqual(len(live), 1)
+        run_dir = live[0].parent
+        self.assertTrue((run_dir / 'relay.token').is_file())
+        self.child.stdin.write(b'\n')
+        _, err = self.child.communicate(timeout=5)
+        self.assertEqual(self.child.returncode, 42, err)
+        self.assertEqual(err, b'')
+        self.assertFalse(run_dir.exists(), 'owned runtime directory survived')
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the test-linked fault host')
+    def test_child_exit_preserves_parent_listener(self):
+        self.host = self.fault_host()[:1]
+        self.env.update(TMPDIR=str(self.root), AISHELL_FAULT='mcp-child-exit')
+        self.start_host()
+        run_dir = self.auto_endpoint()
+        self.local(b':quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(run_dir.exists())
+
+    def test_default_listener_uses_private_subdir_in_deep_home(self):
+        home = self.root / ('h' * 120)
+        home.mkdir(mode=0o700)
+        home.chmod(0o2700)
+        self.env['HOME'] = str(home)
+        self.host = [PROGRAM]
+        self.start_host()
+        run_dir = self.auto_endpoint(home)
+        self.local(b':quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(run_dir.exists())
+
+    @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
+                         'requires the test-linked fault host')
+    def test_default_listener_removes_run_dir_after_bind_fault(self):
+        self.host = self.fault_host()[:1]
+        self.env['TMPDIR'] = str(self.root)
+        for fault in ('mcp-listen', 'mcp-bound-stat'):
+            with self.subTest(fault=fault):
+                self.env['AISHELL_FAULT'] = fault
+                result = self.run_local(data=b':mcp status\n:quit\n')
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(result.stdout, b'mcp: off\n')
+                self.assertTrue(result.stderr.endswith(
+                    b'aishell: cannot start MCP service\n'), result)
+                self.assertEqual(list(self.root.iterdir()), [self.run_dir])
+
+    def test_default_listener_leaves_no_socket_when_fds_are_exhausted(self):
+        def limited():
+            # Stdio, parent, run dir, token, and listener fit; a probe does not.
+            resource.setrlimit(resource.RLIMIT_NOFILE, (7, 7))
+
+        self.env['TMPDIR'] = str(self.root)
+        result = subprocess.run([PROGRAM], input=b':mcp status\n:quit\n',
+                                capture_output=True, cwd=self.run_dir,
+                                env=self.env, timeout=5, preexec_fn=limited)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout, b'mcp: off\n')
+        self.assertEqual(list(self.root.iterdir()), [self.run_dir])
+
+    def test_default_listener_preserves_replaced_relay_file(self):
+        self.auto_host()
+        run_dir = self.auto_endpoint()
+        (run_dir / 'relay.token').rename(run_dir / 'original-file')
+        replacement = run_dir / 'relay.token'
+        replacement.write_bytes(b'not owned by the endpoint')
+        self.local(b':mcp stop\n:mcp status\n')
+        self.output(b'mcp: off\n')
+        self.assertFalse((run_dir / 'mcp.sock').exists())
+        self.assertTrue(replacement.is_file(), 'stop removed the replacement')
+        self.assertEqual(replacement.read_bytes(), b'not owned by the endpoint')
+
+    def test_default_listener_rejects_unpublishable_run_path(self):
+        self.host = [PROGRAM]
+        path = self.root
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        fd = os.open(path, flags)
+        try:
+            part = 'p' * 150
+            while len(os.fsencode(path)) <= 4096:
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                path /= part
+            self.env['TMPDIR'] = str(path)
+            result = self.run_local(data=b':mcp status\n:quit\n')
+            self.assertEqual(result.returncode, 0, result)
+            self.assertEqual(result.stdout, b'mcp: off\n')
+            self.assertEqual(os.listdir(fd), [])
+        finally:
+            os.close(fd)
+
+    def test_default_listener_cleans_directory_without_owner_read(self):
+        # Linux default ACL: owner wx, group and other none.
+        acl = struct.pack('<I', 2) + b''.join(
+            struct.pack('<HHI', tag, perms, 0xffffffff)
+            for tag, perms in ((1, 3), (4, 0), (32, 0)))
+        try:
+            os.setxattr(self.root, 'system.posix_acl_default', acl)
+        except OSError as exc:
+            if exc.errno == errno.EOPNOTSUPP:
+                self.skipTest('runtime filesystem does not support ACLs')
+            raise
+        self.host = [PROGRAM]
+        self.env['TMPDIR'] = str(self.root)
+        result = self.run_local(data=b':mcp status\n:quit\n')
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout, b'mcp: off\n')
+        self.assertEqual(list(self.root.iterdir()), [self.run_dir])
+        self.assertEqual(result.stderr, b'aishell: cannot start MCP service\n')
+
+    def test_default_listener_rejects_symlink_parent_without_cli_failure(self):
+        self.host = [PROGRAM]
+        link = self.root / 'alias'
+        link.symlink_to(self.run_dir, target_is_directory=True)
+        self.env['TMPDIR'] = str(link)
+        result = self.run_local(data=b':mcp status\n:loaded --json\n:quit\n')
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stderr, b'aishell: cannot start MCP service\n')
+        self.assertEqual(result.stdout,
+                         b'mcp: off\n{"schema_version":1,"packages":[]}\n')
+        self.assertEqual(list(self.run_dir.iterdir()), [self.token])
+
+    def test_no_mcp_skips_automatic_start(self):
+        self.env['TMPDIR'] = str(self.root / 'missing')
         result = self.run_local(data=b':mcp status\n:loaded --json\n:quit\n')
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'')
         self.assertTrue(result.stdout.startswith(b'mcp: off\n'), result)
         self.assertFalse(self.endpoint.exists())
         for args, data in (((':mcp', 'status'), b''),
@@ -178,6 +1010,19 @@ class Transport(unittest.TestCase):
             result = self.run_local(*args, data=data)
             self.assertEqual(result.returncode, 2, result)
             self.assertEqual(result.stdout, b'')
+
+    def test_non_loop_invocations_do_not_attempt_mcp_startup(self):
+        self.host = [PROGRAM]
+        self.env['TMPDIR'] = str(self.root / 'missing')
+        for arg in ('--help', '--loaded-json', '--available-json'):
+            with self.subTest(arg=arg):
+                result = self.run_local(arg)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(result.stderr, b'')
+        result = self.run_local('no-such-command')
+        self.assertEqual(result.returncode, 127, result)
+        self.assertEqual(result.stderr,
+                         b'main: no-such-command: unknown command\n')
 
     def test_local_stop_and_exit_remove_owned_socket(self):
         self.start_host()
@@ -495,7 +1340,7 @@ class Transport(unittest.TestCase):
     def test_workspace_closed_on_failed_listen(self):
         work = self.root / 'work'
         work.mkdir()
-        self.host = [Path(os.environ['AISHELL_FAULT_PROGRAM']).resolve()]
+        self.host = self.fault_host()
         self.env['AISHELL_FAULT'] = 'mcp-listen'
         self.start_host()
         self.local(b':mcp start . ../work\n:mcp status\n')
@@ -530,7 +1375,7 @@ class Transport(unittest.TestCase):
     @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
                          'requires the test-linked fault host')
     def test_failed_listen_removes_bound_socket(self):
-        self.host = [Path(os.environ['AISHELL_FAULT_PROGRAM']).resolve()]
+        self.host = self.fault_host()
         self.env['AISHELL_FAULT'] = 'mcp-listen'
         result = self.run_local(data=b':mcp start .\n')
         self.assertEqual(result.returncode, 1, result)
@@ -540,7 +1385,7 @@ class Transport(unittest.TestCase):
     @unittest.skipUnless(os.getenv('AISHELL_FAULT_PROGRAM'),
                          'requires the test-linked fault host')
     def test_failed_bound_socket_stat_preserves_unverified_leaf(self):
-        self.host = [Path(os.environ['AISHELL_FAULT_PROGRAM']).resolve()]
+        self.host = self.fault_host()
         self.env['AISHELL_FAULT'] = 'mcp-bound-stat'
         result = self.run_local(data=b':mcp start .\n')
         self.assertEqual(result.returncode, 1, result)
@@ -600,6 +1445,48 @@ class Transport(unittest.TestCase):
             self.assertEqual(peer.recv(1), b'\x01')
             with self.connect() as additional:
                 self.assert_closed(additional.recv)
+
+    def test_background_completion_keeps_one_local_peer_responsive(self):
+        worker = self.run_dir / 'gate'
+        worker.write_text(
+            '#!/usr/bin/python3\n'
+            'from pathlib import Path\n'
+            'import time\n'
+            'print("READY", flush=True)\n'
+            'until = time.monotonic() + 10\n'
+            'while not Path("release").exists():\n'
+            '    if time.monotonic() >= until: raise SystemExit(99)\n'
+            '    time.sleep(0.01)\n'
+            'raise SystemExit(7)\n')
+        worker.chmod(0o700)
+        self.host.extend(['--external', f'gate={worker}'])
+        self.start_host()
+        self.start_service()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            tools = self.rpc(peer, reader, 'tools/list')['result']
+            self.local(b'gate &\n:mcp status\n')
+            stream = self.child.stderr
+            self.assertTrue(select.select([stream], [], [], 5)[0])
+            started = stream.readline()
+            self.assertRegex(started, rb'^aishell: \[\d+\] started\n$')
+            self.assertTrue(select.select([self.child.stdout], [], [], 5)[0])
+            lines = {self.child.stdout.readline()}
+            self.assertTrue(select.select([self.child.stdout], [], [], 5)[0])
+            lines.add(self.child.stdout.readline())
+            self.assertEqual(lines, {b'READY\n', b'mcp: on\n'})
+            self.assertEqual(self.rpc(peer, reader, 'ping')['result'], {})
+            with self.connect() as additional:
+                self.assert_closed(additional.recv)
+            (self.run_dir / 'release').touch()
+            self.assertTrue(select.select([stream], [], [], 5)[0])
+            self.assertEqual(stream.readline(),
+                             started.replace(b'started', b'done (7)'))
+            self.assertEqual(self.rpc(peer, reader, 'tools/list')['result'],
+                             tools)
+        self.local(b':quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(self.endpoint.exists())
 
     def test_split_and_joined_frames_use_one_live_session(self):
         self.start_host()
@@ -868,19 +1755,150 @@ class Transport(unittest.TestCase):
 
         self.sdk_check(check)
 
-    def sdk_check(self, check):
+    @unittest.skipUnless(os.getenv('AISHELL_TEST_MCP_SDK') == '1',
+                         'run test-mcp-sdk with the pinned Python SDK')
+    def test_sdk_discovers_and_calls_default_listener(self):
+        self.auto_host()
+        run_dir = self.auto_endpoint()
+
+        async def check(sdk):
+            tools = (await sdk.list_tools()).tools
+            self.assertEqual([tool.name for tool in tools], ['pkg_list'])
+            result = await sdk.call_tool('pkg_list', {})
+            self.assertFalse(result.is_error)
+            self.assertEqual(result.structured_content, {'rows': []})
+
+        self.sdk_check(check, run_dir)
+        self.assertFalse(run_dir.exists())
+
+    @unittest.skipUnless(os.getenv('AISHELL_TEST_MCP_SDK') == '1',
+                         'run test-mcp-sdk with the pinned Python SDK')
+    def test_sdk_admin_exact_selection_via_native_relay(self):
+        _, version, release = self.install_catalog_hello()
+        payload = release / 'lib/hello.so'
+        original = payload.read_bytes()
+        selection = release.parent / '.active/hello'
+        self.start_host()
+        self.local(b':mcp start-admin .\n:mcp status\n')
+        self.output(b'mcp: on (package admin)\n')
+
+        async def check(sdk):
+            async def discover():
+                return {t.name: t for t in (await sdk.list_tools()).tools}
+
+            identity = {'name': 'hello', 'version': version}
+            tools = await discover()
+            self.assertEqual(set(tools),
+                             {'pkg_list', 'pkg_activate', 'pkg_deactivate'})
+            for name in ('pkg_activate', 'pkg_deactivate'):
+                schema = tools[name].input_schema
+                self.assertEqual(set(schema['required']), set(identity))
+                self.assertFalse(schema['additionalProperties'])
+                self.assertEqual({k: v['type']
+                                  for k, v in schema['properties'].items()},
+                                 dict.fromkeys(identity, 'string'))
+            result = await sdk.call_tool('pkg_activate', identity)
+            self.assertFalse(result.is_error)
+            self.assertEqual(result.structured_content['status'], 'ok')
+            self.assertTrue(result.structured_content['committed'])
+            self.assertEqual(selection.read_text().strip(), version)
+            self.assertIn('hello', await discover())
+            greeting = await sdk.call_tool('hello', {'name': 'Ada'})
+            self.assertEqual(greeting.content[0].text, 'Hello, Ada!\n')
+            self.local(b'hello --name Ada\n')
+            self.output(b'Hello, Ada!\n')
+            for tool, status in (('pkg_activate', 'not_found'),
+                                 ('pkg_deactivate', 'version_mismatch')):
+                result = await sdk.call_tool(tool, dict(identity,
+                                                        version='0.0.0'))
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.structured_content['status'], status)
+                self.assertFalse(result.structured_content['committed'])
+                self.assertEqual(selection.read_text().strip(), version)
+                self.assertIn('hello', await discover())
+                greeting = await sdk.call_tool('hello', {'name': 'Ada'})
+                self.assertEqual(greeting.content[0].text, 'Hello, Ada!\n')
+            result = await sdk.call_tool('pkg_deactivate', identity)
+            self.assertFalse(result.is_error)
+            self.assertTrue(result.structured_content['committed'])
+            self.assertNotIn('hello', await discover())
+            with self.assertRaises(MCPError) as error:
+                await sdk.call_tool('hello', {})
+            self.assertEqual(error.exception.error.code, -32602)
+            self.assertFalse(selection.exists())
+            self.assertEqual(payload.read_bytes(), original)
+
+        from mcp.shared.exceptions import MCPError
+        self.sdk_check(check, relay=[str(ROOT / 'build/mcp-relay')])
+
+    @unittest.skipUnless(os.getenv('AISHELL_TEST_MCP_SDK') == '1',
+                         'requires the pinned MCP SDK')
+    def test_sdk_upload_install_activate_and_call_via_native_relay(self):
+        version, files = self.upload_bundle()
+        catalog = self.run_local('--available-json')
+        self.assertEqual(catalog.returncode, 0, catalog.stderr)
+        self.assertEqual(json.loads(catalog.stdout)['packages'], [])
+        self.approve_upload(files)
+        self.start_upload_admin()
+        store = self.run_dir / '.mysh/pkgs'
+
+        async def check(sdk):
+            async def call(tool, args, status='ok'):
+                reply = await sdk.call_tool(tool, args)
+                self.assertEqual(reply.is_error, status != 'ok')
+                self.assertEqual(reply.structured_content['status'], status)
+                return reply.structured_content
+
+            async def names():
+                return {tool.name for tool in (await sdk.list_tools()).tools}
+
+            async def upload():
+                args = {'files': self.upload_inventory(files)}
+                ident = (await call('pkg_upload_begin', args))['upload_id']
+                for chunk in self.upload_chunks(files, ident):
+                    await call('pkg_upload_chunk', chunk)
+                args = {'upload_id': ident}
+                await call('pkg_upload_finish', args)
+                return args
+
+            self.assertNotIn('hello', await names())
+            self.assertIn('pkg_install', await names())
+            args = await upload()
+            self.assertFalse(store.exists())
+            self.assertTrue((await call('pkg_install', args))['committed'])
+            self.assertFalse((store / '.active').exists())
+            self.assertNotIn('hello', await names())
+            await call('pkg_install', args, 'unknown_upload')
+            payload = store / f'hello-{version}' / 'lib/hello.so'
+            installed = payload.stat()
+            duplicate = await call('pkg_install', await upload(), 'rejected')
+            self.assertFalse(duplicate['committed'])
+            self.assertEqual(payload.stat(), installed)
+            self.assertEqual(payload.read_bytes(), files['lib/hello.so'])
+            await call('pkg_activate', {'name': 'hello', 'version': version})
+            self.assertIn('hello', await names())
+            greeting = await sdk.call_tool('hello', {'name': 'Ada'})
+            self.assertEqual(greeting.content[0].text, 'Hello, Ada!\n')
+            self.local(b'hello --name Ada\n')
+            self.output(greeting.content[0].text.encode())
+
+        self.sdk_check(check, relay=[str(ROOT / 'build/mcp-relay')])
+
+    def sdk_check(self, check, automatic_dir=None, relay=RELAY):
         import anyio
         from mcp import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
 
         self.assertEqual(importlib.metadata.version('mcp'), '2.0.0')
-        relay_key = self.run_dir / 'relay.token'
-        relay_key.write_bytes(self.key)
-        relay_key.chmod(0o600)
+        run_dir = automatic_dir or self.run_dir
+        if automatic_dir is None:
+            relay_key = run_dir / 'relay.token'
+            relay_key.write_bytes(self.key)
+            relay_key.chmod(0o600)
 
         async def call():
-            params = StdioServerParameters(command=RELAY[0], args=RELAY[1:],
-                                           cwd=self.run_dir, env=self.env)
+            params = StdioServerParameters(command=relay[0], args=relay[1:],
+                                           cwd=run_dir, env=self.env)
             with anyio.fail_after(10):
                 async with stdio_client(params) as (reader, writer):
                     async with ClientSession(

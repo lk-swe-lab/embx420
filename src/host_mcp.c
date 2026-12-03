@@ -1,6 +1,11 @@
+/* Summary: Handle MCP requests and build replies.
+ * Purpose: Let clients find and call the tools that AiShell exposes.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #include "host_mcp.h"      /* Session, frame and reply limits. */
 #include "host_pkg_list.h" /* Bounded inventory and row ownership. */
+#include "host_pkg_selection.h" /* Exact activation and deactivation. */
 #include "module_runtime.h" /* Visible ls and text tool providers. */
 #include "pkg_fs.h"        /* pkg_child_dir. */
 #include "pkg_json.h"      /* pj_parse, pj_free, pj_get, pj_value. */
@@ -30,10 +35,27 @@ static const char files_descriptor[] =
         "No parent steps or symbolic links.\"}}},"
     "\"annotations\":{\"readOnlyHint\":true}}";
 
+static const struct {
+    const char *name;
+    const char *description;
+    pkg_selection_status (*run)(pkg_selection_request);
+} package_tools[] = {
+    {"pkg_activate", "Activate an exact installed package version.",
+     host_pkg_activate_exact},
+    {"pkg_deactivate", "Deactivate an exact selected package version.",
+     host_pkg_deactivate_exact},
+};
+
+#define PACKAGE_TOOL_COUNT (sizeof(package_tools) / sizeof(package_tools[0]))
+#define PACKAGE_NAME "name"
+#define PACKAGE_VERSION "version"
+
 typedef struct {
     char *data;
     size_t size;
     int full;
+    int local;
+    int tool_failed;
 } writer;
 
 /* Purpose: Append bytes or mark the whole reply too large.
@@ -101,6 +123,10 @@ static void begin(writer *out, const pj_value *id)
 {
     out->size = 0;
     out->full = 0;
+    if (out->local) {
+        put(out, "{");
+        return;
+    }
     put(out, "{\"jsonrpc\":\"2.0\",");
     if (id) {
         put(out, "\"id\":");
@@ -276,6 +302,7 @@ static size_t list_descriptor(char *doc, size_t cap)
 static void tool_error(writer *out, const pj_value *id, const char *message)
 {
     begin(out, id);
+    out->tool_failed = 1;
     put(out, "\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\","
              "\"text\":");
     quote(out, message, strlen(message));
@@ -450,20 +477,13 @@ static void encode_file_rows(writer *out, const pj_value *id,
 }
 
 /* Purpose: Collect one bounded directory from the selected workspace.
- * Args: out is started; id, arguments, workspace and provider are borrowed.
+ * Args: out is started; id, path, workspace and provider are borrowed.
  * Rets: void. Failure emits a tool error with no rows.
  */
-static void files_call(writer *out, const pj_value *id,
-                       const pj_value *arguments, int workspace,
-                       const aishell_list_files_v1 *provider)
+static void files_call(writer *out, const pj_value *id, const char *path,
+                       int workspace, const aishell_list_files_v1 *provider)
 {
-    const pj_value *path = pj_get(arguments, PATH_KEY);
-    if (!only(arguments, KEYS(PATH_KEY)) ||
-        (path && (!is(path, PJ_STRING) || !relative_directory(path->text)))) {
-        tool_error(out, id, "Supply a relative directory path without '..'.");
-        return;
-    }
-    DIR *dir = files_open(workspace, path ? path->text : ".");
+    DIR *dir = files_open(workspace, path);
     if (!dir) {
         tool_error(out, id, "Cannot read the workspace directory.");
         return;
@@ -530,28 +550,20 @@ static void text_tool_doc(writer *out, const aishell_text_tool_v1 *tool,
     put(out, "}}}}");
 }
 
-/* Purpose: Validate and call the text provider without CLI dispatch.
- * Args: out is bounded; id, arguments, tool and input are borrowed.
+/* Purpose: Execute the text provider without CLI dispatch.
+ * Args: out is bounded; id, optional value and provider are borrowed.
  * Rets: void.
  */
-static void text_tool_call(writer *out, const pj_value *id,
-                           const pj_value *arguments,
-                           const aishell_text_tool_v1 *tool,
-                           const text_input *input)
+static void text_tool_call(writer *out, const pj_value *id, const char *value,
+                           const aishell_text_tool_v1 *tool)
 {
-    const pj_value *value = pj_get(arguments, input->name);
-    if (!only(arguments, KEYS(input->name)) ||
-        (value && !is(value, PJ_STRING))) {
-        tool_error(out, id, "Supply only the optional string input.");
-        return;
-    }
     char text[HOST_MCP_FRAME_MAX + 32] = "";
     FILE *stream = fmemopen(text, sizeof(text), "w");
     if (!stream) {
         tool_error(out, id, "Cannot open the tool output.");
         return;
     }
-    int status = tool->render(stream, value ? value->text : NULL);
+    int status = tool->render(stream, value);
     if (fclose(stream) != 0 || status != 0) {
         tool_error(out, id, "Cannot render the tool output.");
         return;
@@ -561,13 +573,269 @@ static void text_tool_call(writer *out, const pj_value *id,
     put(out, "}]}");
 }
 
+/* Purpose: Describe the two exact package operations.
+ * Args: out is bounded and follows an existing tool entry.
+ * Rets: void.
+ */
+static void package_tool_docs(writer *out)
+{
+    for (size_t i = 0; i < PACKAGE_TOOL_COUNT; ++i) {
+        put(out, ",{\"name\":");
+        const char *name = package_tools[i].name;
+        quote(out, name, strlen(name));
+        put(out, ",\"description\":");
+        const char *description = package_tools[i].description;
+        quote(out, description, strlen(description));
+        put(out, ",\"inputSchema\":{\"type\":\"object\","
+                 "\"additionalProperties\":false,"
+                 "\"required\":[\"" PACKAGE_NAME "\",\"" PACKAGE_VERSION "\"],"
+                 "\"properties\":{\"" PACKAGE_NAME "\":{\"type\":\"string\"},"
+                 "\"" PACKAGE_VERSION "\":{\"type\":\"string\"}}}}");
+    }
+}
+
+/* Purpose: Return a typed outcome without reporting cleanup as rollback.
+ * Args: out is bounded; status is the exact selection operation's result.
+ * Rets: void.
+ */
+static void package_result(writer *out, pkg_selection_status status)
+{
+    static const char *const labels[] = {
+        [PKG_SELECTION_OK] = "ok",
+        [PKG_SELECTION_INVALID_REQUEST] = "invalid_request",
+        [PKG_SELECTION_NOT_FOUND] = "not_found",
+        [PKG_SELECTION_VERSION_MISMATCH] = "version_mismatch",
+        [PKG_SELECTION_REJECTED] = "rejected",
+        [PKG_SELECTION_RESTART_REQUIRED] = "restart_required",
+        [PKG_SELECTION_IO_ERROR] = "io_error",
+        [PKG_SELECTION_COMMITTED_WITH_ERROR] = "committed_with_error",
+    };
+    int committed = status == PKG_SELECTION_OK ||
+                    status == PKG_SELECTION_COMMITTED_WITH_ERROR;
+    const char *label = labels[status];
+    put(out, "\"result\":{\"isError\":");
+    put(out, status == PKG_SELECTION_OK ? "false" : "true");
+    put(out, ",\"content\":[{\"type\":\"text\",\"text\":");
+    quote(out, label, strlen(label));
+    put(out, "}],\"structuredContent\":{\"status\":");
+    quote(out, label, strlen(label));
+    put(out, ",\"committed\":");
+    put(out, committed ? "true" : "false");
+    put(out, ",\"restart_required\":");
+    put(out, status == PKG_SELECTION_RESTART_REQUIRED ? "true" : "false");
+    put(out, "}}");
+}
+
+/* Purpose: Observe the current text-tool route and generated input schema.
+ * Args: input receives the schema; initialize it to zero before calling.
+ * Rets: A borrowed provider, or NULL if not supported or not visible.
+ */
+static const aishell_text_tool_v1 *visible_text(text_input *input)
+{
+    const aishell_text_tool_v1 *tool = module_runtime_text_tool(HELLO_TOOL);
+    if (!tool || tool->describe(text_input_copy, input) != 0 || !input->name[0])
+        return NULL;
+    return tool;
+}
+
+/* Purpose: Write the shared tool catalog for discovery and local proposals.
+ * Args: out is bounded; base is the pkg_list descriptor; session sets admin
+ * visibility; workspace is a borrowed descriptor or -1.
+ * Rets: void.
+ */
+static void tool_catalog(writer *out, const char *base, size_t size,
+                         const host_mcp_session *session, int workspace)
+{
+    put(out, "{\"tools\":[");
+    append(out, base, size);
+    if (session && session->package_admin) {
+        package_tool_docs(out);
+        for (size_t i = 0; session->upload_policy && i < UPLOAD_TOOL_COUNT; ++i)
+            put(out, host_upload_docs[i]);
+    }
+    if (workspace >= 0 && module_runtime_list_files()) {
+        put(out, ",");
+        put(out, files_descriptor);
+    }
+    text_input input = {0};
+    const aishell_text_tool_v1 *text_tool = visible_text(&input);
+    if (text_tool) {
+        put(out, ",");
+        text_tool_doc(out, text_tool, &input);
+    }
+    put(out, "]}");
+}
+
+/* Purpose: Build the non-admin tool catalog without any peer or RPC request.
+ * Args: workspace is a borrowed descriptor or -1; reply starts empty.
+ * Rets: 0 transfers allocated bytes to reply; -1 leaves reply empty.
+ */
+int host_mcp_catalog(int workspace, host_mcp_reply *reply)
+{
+    char descriptor[1024];
+    size_t size = list_descriptor(descriptor, sizeof(descriptor));
+    writer out = {.data = size ? malloc(HOST_MCP_REPLY_MAX) : NULL};
+    if (!out.data)
+        return -1;
+    tool_catalog(&out, descriptor, size, NULL, workspace);
+    if (out.full) {
+        free(out.data);
+        return -1;
+    }
+    *reply = (host_mcp_reply){out.data, out.size};
+    return 0;
+}
+
+/* Purpose: Validate and optionally run one ordinary tool.
+ * Args: out/id are reply state (out NULL validates only); name and arguments
+ * are borrowed; workspace is a borrowed descriptor or -1.
+ * Rets: 1 accepted, 0 rejected. An execution failure is in the reply.
+ */
+static int ordinary_call(writer *out, const pj_value *id, const pj_value *name,
+                         const pj_value *args, int workspace)
+{
+    const char *error = NULL;
+    if (equals(name, LIST_FILES)) {
+        const aishell_list_files_v1 *provider =
+            workspace >= 0 ? module_runtime_list_files() : NULL;
+        if (!provider)
+            goto unavailable;
+        const pj_value *path = pj_get(args, PATH_KEY);
+        if (!only(args, KEYS(PATH_KEY)) ||
+            (path && (!is(path, PJ_STRING) || !relative_directory(path->text))))
+            error = "Supply a relative directory path without '..'.";
+        else if (out)
+            files_call(out, id, path ? path->text : ".", workspace, provider);
+    } else if (equals(name, HELLO_TOOL)) {
+        text_input input = {0};
+        const aishell_text_tool_v1 *tool = visible_text(&input);
+        if (!tool)
+            goto unavailable;
+        const pj_value *value = pj_get(args, input.name);
+        if (!only(args, KEYS(input.name)) || (value && !is(value, PJ_STRING)))
+            error = "Supply only the optional string input.";
+        else if (out)
+            text_tool_call(out, id, value ? value->text : NULL, tool);
+    } else {
+        char descriptor[1024];
+        size_t size = list_descriptor(descriptor, sizeof(descriptor));
+        pj_value *doc = size ? pj_parse(descriptor, size) : NULL;
+        const pj_value *tool = pj_get(doc, "name");
+        int known = is(tool, PJ_STRING);
+        int matches = known && equals(name, tool->text);
+        pj_free(doc);
+        if (!known) {
+            if (out)
+                rpc_error(out, id, INTERNAL_ERROR);
+            return 0;
+        }
+        if (!matches)
+            goto unavailable;
+        pkg_list_request request;
+        if (pkg_list_normalize(args && args->child, &request))
+            error = "Package list arguments must be an empty object.";
+        else if (out)
+            list_call(out, id, args);
+    }
+    if (error && out)
+        tool_error(out, id, error);
+    return error == NULL;
+
+unavailable:
+    if (out)
+        rpc_error(out, id, INVALID_PARAMS);
+    return 0;
+}
+
+/* Purpose: Validate an ordinary proposal, show it, and run only on approval.
+ * Args: proposal borrows a validated displayable line; confirm is local input;
+ * workspace is borrowed; reply transfers data only on execution.
+ * Rets: -1 invalid/error, 0 declined, 1 completed, 2 tool failure.
+ */
+int host_mcp_proposal(const char *proposal, int (*confirm)(const char *),
+                      int workspace, host_mcp_reply *reply)
+{
+    pj_value *doc = pj_parse(proposal, strlen(proposal));
+    const pj_value *name = pj_get(doc, "name");
+    const pj_value *args = pj_get(doc, "arguments");
+    int result = -1;
+    if (!is(doc, PJ_OBJECT) || !only(doc, KEYS("name", "arguments")) ||
+        !is(name, PJ_STRING) || !is(args, PJ_OBJECT) ||
+        !ordinary_call(NULL, NULL, name, args, workspace))
+        goto done;
+    result = confirm(proposal);
+    if (result != 1)
+        goto done;
+    result = -1;
+    writer out = {.data = malloc(HOST_MCP_REPLY_MAX), .local = 1};
+    if (!out.data)
+        goto done;
+    begin(&out, NULL);
+    int accepted = ordinary_call(&out, NULL, name, args, workspace);
+    put(&out, "}\n");
+    if (!accepted || out.full) {
+        free(out.data);
+        goto done;
+    }
+    *reply = (host_mcp_reply){out.data, out.size};
+    result = out.tool_failed ? 2 : 1;
+done:
+    pj_free(doc);
+    return result;
+}
+
+/* Purpose: Validate and dispatch an exact package operation.
+ * Args: out is started; id and arguments are borrowed; index selects a tool.
+ * Rets: void.
+ */
+static void package_call(writer *out, const pj_value *id,
+                         const pj_value *arguments, size_t index)
+{
+    const pj_value *name = pj_get(arguments, PACKAGE_NAME);
+    const pj_value *version = pj_get(arguments, PACKAGE_VERSION);
+    if (!only(arguments, KEYS(PACKAGE_NAME, PACKAGE_VERSION)) ||
+        !is(name, PJ_STRING) || !is(version, PJ_STRING)) {
+        rpc_error(out, id, INVALID_PARAMS);
+        return;
+    }
+    pkg_selection_request request = {name->text, version->text};
+    package_result(out, package_tools[index].run(request));
+}
+
+/* Purpose: Encode an upload outcome without exposing local paths.
+ * Args: out receives the reply; result borrows the operation outcome.
+ * Rets: void.
+ */
+static void upload_result(writer *out, const host_upload_result *result)
+{
+    put(out, "\"result\":{\"isError\":");
+    put(out, !strcmp(result->status, "ok") ? "false" : "true");
+    put(out, ",\"content\":[{\"type\":\"text\",\"text\":");
+    quote(out, result->status, strlen(result->status));
+    put(out, "}],\"structuredContent\":{\"status\":");
+    quote(out, result->status, strlen(result->status));
+    put(out, ",\"committed\":");
+    put(out, result->committed ? "true" : "false");
+    if (result->id[0]) {
+        put(out, ",\"upload_id\":");
+        quote(out, result->id, strlen(result->id));
+    }
+    if (result->committed) {
+        put(out, ",\"name\":");
+        quote(out, result->release.name, strlen(result->release.name));
+        put(out, ",\"version\":");
+        quote(out, result->release.version, strlen(result->release.version));
+    }
+    put(out, "}}");
+}
+
 /* Purpose: Discover or call the supported tools.
  * Args: out is started; id, params and workspace are borrowed.
- *       call selects execution rather than discovery.
+ *       call selects execution; session owns admin and upload state.
  * Rets: void.
  */
 static void tools(writer *out, const pj_value *id, const pj_value *params,
-                  int call, int workspace)
+                  int call, int workspace, host_mcp_session *session)
 {
     const pj_value *name = pj_get(params, "name");
     const pj_value *arguments = pj_get(params, "arguments");
@@ -579,57 +847,39 @@ static void tools(writer *out, const pj_value *id, const pj_value *params,
         rpc_error(out, id, INVALID_PARAMS);
         return;
     }
-    const aishell_list_files_v1 *provider = NULL;
-    if (workspace >= 0 && (!call || equals(name, LIST_FILES)))
-        provider = module_runtime_list_files();
-    if (call && equals(name, LIST_FILES)) {
-        if (provider)
-            files_call(out, id, arguments, workspace, provider);
+    for (size_t i = 0; call && i < PACKAGE_TOOL_COUNT; ++i) {
+        if (!equals(name, package_tools[i].name))
+            continue;
+        if (session->package_admin)
+            package_call(out, id, arguments, i);
         else
             rpc_error(out, id, INVALID_PARAMS);
         return;
     }
-    const aishell_text_tool_v1 *text_tool = NULL;
-    text_input input = {0};
-    if (!call || equals(name, HELLO_TOOL)) {
-        text_tool = module_runtime_text_tool(HELLO_TOOL);
-        if (text_tool && (text_tool->describe(text_input_copy, &input) != 0 ||
-                          !input.name[0]))
-            text_tool = NULL;
-    }
-    if (call && equals(name, HELLO_TOOL)) {
-        if (text_tool)
-            text_tool_call(out, id, arguments, text_tool, &input);
-        else
+    int upload_enabled = session->package_admin && session->upload_policy;
+    for (size_t i = 0; call && i < UPLOAD_TOOL_COUNT; ++i) {
+        if (!equals(name, host_upload_names[i]))
+            continue;
+        if (upload_enabled) {
+            host_upload_result result = host_upload_call(
+                session->upload_policy, &session->upload, i, arguments);
+            upload_result(out, &result);
+        } else {
             rpc_error(out, id, INVALID_PARAMS);
+        }
+        return;
+    }
+    if (call) {
+        ordinary_call(out, id, name, arguments, workspace);
         return;
     }
     char descriptor[1024];
     size_t size = list_descriptor(descriptor, sizeof(descriptor));
     if (size == 0) {
         rpc_error(out, id, INTERNAL_ERROR);
-    } else if (!call) {
-        put(out, "\"result\":{\"tools\":[");
-        append(out, descriptor, size);
-        if (provider) {
-            put(out, ",");
-            put(out, files_descriptor);
-        }
-        if (text_tool) {
-            put(out, ",");
-            text_tool_doc(out, text_tool, &input);
-        }
-        put(out, "]}");
     } else {
-        pj_value *doc = pj_parse(descriptor, size);
-        const pj_value *tool = pj_get(doc, "name");
-        if (!is(tool, PJ_STRING))
-            rpc_error(out, id, INTERNAL_ERROR);
-        else if (!equals(name, tool->text))
-            rpc_error(out, id, INVALID_PARAMS);
-        else
-            list_call(out, id, arguments);
-        pj_free(doc);
+        put(out, "\"result\":");
+        tool_catalog(out, descriptor, size, session, workspace);
     }
 }
 
@@ -637,7 +887,7 @@ static void tools(writer *out, const pj_value *id, const pj_value *params,
  * Args: out is started; session, method, id, params and workspace are borrowed.
  * Rets: 1 to advance to initializing after a complete reply, 0 otherwise.
  */
-static int dispatch(writer *out, const host_mcp_session *session,
+static int dispatch(writer *out, host_mcp_session *session,
                     const pj_value *method, const pj_value *id,
                     const pj_value *params, int workspace)
 {
@@ -653,9 +903,9 @@ static int dispatch(writer *out, const host_mcp_session *session,
     } else if (session->phase != MCP_READY) {
         rpc_error(out, id, NOT_READY);
     } else if (equals(method, "tools/list")) {
-        tools(out, id, params, 0, workspace);
+        tools(out, id, params, 0, workspace, session);
     } else if (equals(method, "tools/call")) {
-        tools(out, id, params, 1, workspace);
+        tools(out, id, params, 1, workspace, session);
     } else {
         rpc_error(out, id, NOT_FOUND);
     }

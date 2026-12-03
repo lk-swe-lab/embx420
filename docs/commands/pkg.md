@@ -40,13 +40,8 @@ command without rebuilding/restarting. Remove hides it, but keeps immutable
 versions. Use reactivates that retained same version. For isolated HOME and
 actual captured output, use the [catalog demo](../../demo/README.md).
 
-- `packages/hello-so/pkg.json` owns identity/version/inventory; schema 2 bundles
-  contain `lib/COMMAND.so`, generated docs and `metadata/commands.json`.
-  Source command specs own actual callbacks/help/catalog. Before install/use
-  selection, stored command metadata must semantically match the loaded spec's
-  `cmd_metadata_write` output, including summary/help/usage and ordered grammar.
-  Whitespace/object key order do not matter; drift/missing visitors reject.
-  Executable-only schema-1 packages are explicitly rejected by the live shell.
+- See the [native manifest and release version policy](../PACKAGES.md) for
+  bundle fields, schema-2 and schema-3 validation, and compatible updates.
 - Store: `$HOME/.mysh/pkgs/NAME-VERSION`; `.active/NAME` is a regular file with
   the exact version bytes (no newline). HOME must be absolute for pkg operations.
   Writes use the package lock and atomic selection rename. No standard-command

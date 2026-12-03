@@ -28,6 +28,7 @@ int pkg_scan_take(pkg_scan_budget *budget, size_t *left, uintmax_t amount);
 int pkg_dir_open(const char *path);
 int pkg_dirs_disjoint(int first, int second);
 int pkg_install_disjoint(int source);
+int pkg_stage_parent_disjoint(int parent);
 int pkg_child_dir(int parent, const char *name, int create, int managed);
 int pkg_child_dir_checked(int parent, const char *name, int create, int managed,
                           pkg_fs_status *status);

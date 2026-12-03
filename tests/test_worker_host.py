@@ -111,6 +111,17 @@ AISHELL_EXPORT const execution_v1 *aishell_execution_entry_v1(void) {
             'commands': [metadata]}))
         return self.catalog([entry])
 
+    def test_native_cat_reads_redirected_input(self):
+        catalog = self.native_catalog()
+        data = b'\x00\xff\r\nworker\x00tail'
+        (self.home / 'input').write_bytes(data)
+        result = self.run_host('--no-mcp', '--catalog', str(catalog),
+                               '--load', 'cat', '--external',
+                               'print=/usr/bin/printf',
+                               data=b'cat < input\nprint NEXT\n')
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, data + b'NEXT', b''))
+
     def test_hidden_internal_cannot_republish_over_external(self):
         entry = self.bundle()
         library = self.home / entry['path'] / 'lib/sample.so'
@@ -309,6 +320,42 @@ AISHELL_EXPORT const execution_v1 *aishell_execution_entry_v1(void) {
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertEqual(result.stdout, b'')
 
+    def test_background_completion_preserves_last_pipe_reader(self):
+        program = Path(os.environ.get('AISHELL_FAULT_PROGRAM',
+                                      ROOT / 'build/aishell-fault'))
+        for end in (b'', b':quit\n'):
+            with self.subTest(end=end):
+                reader, writer = os.pipe()
+                try:
+                    env = dict(self.env, AISHELL_NOTICE_READER=str(reader))
+                    proc = subprocess.Popen(
+                        [str(program), '--no-mcp', '--external', 'ok=/bin/true',
+                         '--external', 'fail=/bin/false'], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=writer, env=env,
+                        cwd=self.home, pass_fds=(reader,))
+                finally:
+                    os.close(reader)
+                    os.close(writer)
+                self.addCleanup(self.close_process, proc)
+                out, _ = proc.communicate(b'ok &\nfail\n' + end, timeout=4)
+                self.assertEqual(proc.returncode, 1, out)
+                self.assertEqual(out, b'completion hit EPIPE\n')
+
+    def test_background_completion_drops_unwritable_notice(self):
+        self.program = Path(os.environ.get('AISHELL_FAULT_PROGRAM',
+                                           ROOT / 'build/aishell-fault'))
+        self.env['AISHELL_FAULT'] = 'background-notice-eagain'
+        for end in (b'', b':quit\n'):
+            with self.subTest(end=end):
+                result = self.run_host('--no-mcp', '--external', 'ok=/bin/true',
+                                       '--external', 'fail=/bin/false',
+                                       data=b'ok &\nfail\n' + end)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, b'completion hit EAGAIN\n')
+                self.assertRegex(result.stderr, rb'(?m)^aishell: \[\d+\] started$')
+                self.assertIn(b'AUDIT fds=0 threads=2 joins=2 children=2 reaps=2',
+                              result.stderr)
+
     def test_partial_launch_and_construction_signals_have_exact_cleanup(self):
         import re
         path = self.native_catalog()
@@ -327,7 +374,10 @@ AISHELL_EXPORT const execution_v1 *aishell_execution_entry_v1(void) {
         for mode, script, expected, audit in scenarios:
             with self.subTest(mode=mode):
                 self.env['AISHELL_FAULT'] = mode
-                result = self.run_host('--catalog', str(path), '--load', 'cat',
+                # The audit spans first pipe creation through process exit.
+                # Do not include the independent MCP shutdown in that delta.
+                result = self.run_host('--no-mcp', '--catalog', str(path),
+                                       '--load', 'cat',
                                        '--external', 'copy=/usr/bin/cat',
                                        data=(script + '\n:quit\n').encode())
                 self.assertEqual(result.returncode, expected, result.stderr)
@@ -462,8 +512,8 @@ AISHELL_EXPORT const execution_v1 *aishell_execution_entry_v1(void) {
         self.assertEqual(result.returncode, 0, result.stderr)
         # Backslash has the retained shell meaning inside double quotes.
         self.assertEqual(result.stdout, b'a|bnna|bn')
-        for line in [b'|copy', b'copy|', b'copy||copy', b'copy >file',
-                     b'copy &', b'copy;', b'copy "unterminated', b'copy \\']:
+        for line in [b'|copy', b'copy|', b'copy||copy', b'copy >>file',
+                     b'copy & &', b'copy;', b'copy "unterminated', b'copy \\']:
             result = self.run_host('--external', 'copy=/bin/true', data=line)
             self.assertEqual(result.returncode, 2, (line, result.stderr))
             self.assertEqual(result.stdout, b'')

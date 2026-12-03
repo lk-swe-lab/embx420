@@ -55,8 +55,9 @@ int main(void) {
                                 check=True)
         recipe = next(line for line in result.stdout.splitlines()
                       if line.startswith('python3 scripts/build_catalog.py '))
-        self.assertEqual(recipe.split()[2:], ['--version', '0.4.24',
-                                             '--output', 'build/catalog-0.4.24'])
+        self.assertEqual(recipe.split()[2:],
+                         ['--version', '0.4.26',
+                          '--output', 'build/catalog-0.4.26'])
 
     def test_example_module_rebuilds_after_abi_header_change(self):
         command = ['make', '--no-print-directory', '-n',
@@ -92,7 +93,7 @@ int main(void) {
                           ctypes.sizeof(builder.Command), builder.Module.commands.offset,
                           builder.Command.print_usage.offset])
 
-    def test_real_catalog_has_23_usage_only_bundles(self):
+    def test_real_catalog_has_24_usage_only_bundles(self):
         # Run a valid baseline without a missing-file/import error during RED.
         try:
             builder = importlib.import_module('build_catalog')
@@ -108,9 +109,9 @@ int main(void) {
             self.assertEqual(set(catalog), {'schema_version', 'packages'})
             self.assertEqual(catalog['schema_version'], 1)
             names = [p['name'] for p in catalog['packages']]
-            self.assertEqual(len(names), 23)
+            self.assertEqual(len(names), 24)
             self.assertEqual(names, sorted(set(names)))
-            self.assertTrue({'pkg', 'help', 'cd', 'hello'} <= set(names))
+            self.assertTrue({'pkg', 'help', 'cd', 'echo', 'hello'} <= set(names))
             for package in catalog['packages']:
                 self.assertEqual(set(package), {'name', 'version', 'description',
                                                 'path', 'commands'})
@@ -146,12 +147,17 @@ int main(void) {
             builder.build(args)
             self.assertEqual(snapshot(), before)
 
+    @staticmethod
+    def copy_catalog_inputs(root):
+        for directory in ('modules', 'example-modules', 'catalog-modules'):
+            relative = Path('build') / directory
+            shutil.copytree(ROOT / relative, root / relative)
+
     def test_unlisted_input_files_are_rejected_before_native_loading(self):
         builder = importlib.import_module('build_catalog')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            shutil.copytree(ROOT / 'build/modules', root / 'build/modules')
-            shutil.copytree(ROOT / 'build/example-modules', root / 'build/example-modules')
+            self.copy_catalog_inputs(root)
             marker = root / 'build/modules/unknown.so'
             marker.write_bytes(b'not a module')
             args = argparse.Namespace(output=root / 'output', version='0.3.0')
@@ -179,8 +185,7 @@ int main(void) {
                        'extra-dir', 'missing', 'changed-binary', 'new-version'):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                shutil.copytree(ROOT / 'build/modules', root / 'build/modules')
-                shutil.copytree(ROOT / 'build/example-modules', root / 'build/example-modules')
+                self.copy_catalog_inputs(root)
                 args = argparse.Namespace(output=root / 'catalog', version='0.3.0')
                 with patch.object(builder, 'ROOT', root):
                     builder.build(args)
@@ -230,8 +235,7 @@ int main(void) {
         for kind in ('symlink', 'hardlink', 'fifo', 'corrupt'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                shutil.copytree(ROOT / 'build/modules', root / 'build/modules')
-                shutil.copytree(ROOT / 'build/example-modules', root / 'build/example-modules')
+                self.copy_catalog_inputs(root)
                 binary = root / 'build/example-modules/hello.so'
                 binary.unlink()
                 if kind == 'symlink':
@@ -252,8 +256,7 @@ int main(void) {
         builder = importlib.import_module('build_catalog')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            shutil.copytree(ROOT / 'build/modules', root / 'build/modules')
-            shutil.copytree(ROOT / 'build/example-modules', root / 'build/example-modules')
+            self.copy_catalog_inputs(root)
             output = root / 'build/modules/../modules/catalog'
             before = self.snapshot(root)
             with patch.object(builder, 'ROOT', root):

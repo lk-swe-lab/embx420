@@ -2,7 +2,7 @@
 #include "module_runtime.h" /* Host ABI and lifecycle. */
 #include "registry.h"       /* Compatibility registry facade. */
 #include <dirent.h>         /* scandir, alphasort, dirent. */
-#include <dlfcn.h>          /* dlopen, dlsym, dlerror, RTLD_NOW, RTLD_LOCAL. */
+#include <dlfcn.h>          /* dlopen, dlsym, dlerror, dlclose, RTLD_*. */
 #include <stdio.h>          /* fprintf, stderr, snprintf. */
 #include <stdlib.h>         /* free, strdup allocation. */
 #include <string.h>         /* strcmp, strlen, strrchr, strdup, memcpy. */
@@ -14,7 +14,9 @@ typedef struct {
     const cmd_spec_t *spec;
     char *package;
     char *version;
+    char *path;
     int visible;
+    module_origin origin;
 } command_slot;
 static command_slot slots[COMMAND_LIMIT];
 static size_t slot_count;
@@ -132,7 +134,7 @@ int register_command(const cmd_spec_t *spec)
         return old == spec ? 0 : -1;
     if (slot_count == COMMAND_LIMIT)
         return -1;
-    slots[slot_count++] = (command_slot){spec, NULL, NULL, 1};
+    slots[slot_count++] = (command_slot){.spec = spec, .visible = 1};
     return 0;
 }
 
@@ -206,18 +208,36 @@ static void api_hide(void *context, const char *package)
 }
 
 /* Purpose: Load and validate one trusted native descriptor before publication.
- * Args: path must be absolute; descriptor receives a borrowed result.
+ * Args: path is absolute; descriptor borrows result; quiet skips diagnostics.
  * Rets: 0 valid, -1 missing symbol, invalid ABI or resource failure.
  * Notes: Retain even unpublished handles; never recycle dlopen path identities.
  */
-static int inspect(const char *path, const aishell_module_v1 **descriptor)
+static int inspect_module(const char *path,
+                          const aishell_module_v1 **descriptor, int quiet)
 {
-    if (atomic_load(&workers) || path == NULL || path[0] != '/' ||
-        handle_count == HANDLE_LIMIT)
+    if (atomic_load(&workers) || path == NULL || path[0] != '/')
         return -1;
-    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    int flags = RTLD_NOW | RTLD_LOCAL;
+    if (handle_count == HANDLE_LIMIT)
+        flags |= RTLD_NOLOAD;
+    void *handle = dlopen(path, flags);
     if (handle == NULL) {
-        fprintf(stderr, "aishell: module %s: %s\n", path, dlerror());
+        if (!quiet)
+            fprintf(stderr, "aishell: module %s: %s\n", path, dlerror());
+        return -1;
+    }
+    for (size_t i = 0; i < handle_count; ++i) {
+        if (handles[i] != handle)
+            continue;
+        /* Drop only the extra reference. The original stays pinned. */
+        int closed = dlclose(handle);
+        if (closed || observed[i] == NULL)
+            goto invalid;
+        *descriptor = observed[i];
+        return 0;
+    }
+    if (handle_count == HANDLE_LIMIT) {
+        dlclose(handle);
         return -1;
     }
     size_t observation = handle_count++;
@@ -273,8 +293,226 @@ static int inspect(const char *path, const aishell_module_v1 **descriptor)
     *descriptor = d;
     return 0;
 invalid:
-    fprintf(stderr, "aishell: module %s: invalid entry/ABI/descriptor\n", path);
+    if (!quiet)
+        fprintf(stderr, "aishell: module %s: invalid entry/ABI/descriptor\n",
+                path);
     return -1;
+}
+
+/* Purpose: Preserve diagnostic inspection for the legacy loading paths.
+ * Args: path is absolute; descriptor receives a borrowed result.
+ * Rets: 0 valid, -1 rejected.
+ */
+static int inspect(const char *path, const aishell_module_v1 **descriptor)
+{
+    return inspect_module(path, descriptor, 0);
+}
+
+/* Purpose: Inspect a trusted module without host diagnostics or publication.
+ * Args: context is reserved; path is an absolute library path.
+ * Rets: Borrowed single-command spec, or NULL on rejection.
+ */
+const cmd_spec_t *module_runtime_inspect_quiet(void *context, const char *path)
+{
+    (void)context;
+    const aishell_module_v1 *descriptor;
+    if (inspect_module(path, &descriptor, 1) || descriptor->command_count != 1)
+        return NULL;
+    return descriptor->commands[0];
+}
+
+/* Purpose: Apply a prepared change, or discard its unpublished allocations.
+ * Args: change owns reservations; commit selects publication or discard.
+ * Rets: void.
+ */
+void module_runtime_finish_package(module_package_change *change, int commit)
+{
+    if (change->owner != NULL && commit) {
+        for (size_t i = 0; i < change->count; ++i)
+            slots[slot_count++] = (command_slot){change->specs[i],
+                change->owner, change->version, change->paths[i], 1,
+                change->origin};
+    } else if (commit) {
+        for (size_t i = 0; i < change->count; ++i)
+            slots[change->indices[i]].visible = change->visible;
+    } else {
+        for (size_t i = 0; i < change->count; ++i)
+            free(change->paths[i]);
+        free(change->version);
+        free(change->owner);
+    }
+    *change = (module_package_change){0};
+}
+
+/* Purpose: Reserve identity and provenance for a new command set.
+ * Args: change is empty; identity, paths and specs are borrowed; count > 0.
+ * Rets: 0 prepared, -1 if allocation fails.
+ */
+static int reserve_package(module_package_change *change, const char *package,
+                           const char *version, const char *const *paths,
+                           const cmd_spec_t *const *specs, size_t count)
+{
+    change->owner = strdup(package);
+    change->version = strdup(version);
+    change->count = count;
+    if (change->owner == NULL || change->version == NULL)
+        goto failed;
+    for (size_t i = 0; i < count; ++i) {
+        change->specs[i] = specs[i];
+        change->paths[i] = strdup(paths[i]);
+        if (change->paths[i] == NULL)
+            goto failed;
+    }
+    return 0;
+failed:
+    module_runtime_finish_package(change, 0);
+    return -1;
+}
+
+/* Purpose: Prepare exact visibility without changing the registry.
+ * Args: change is empty; identity, paths and validated specs are borrowed.
+ * Rets: 0 prepared, 1 different payload mapped, -1 rejected.
+ */
+int module_runtime_prepare_exact(module_package_change *change,
+                                 const char *package, const char *version,
+                                 const char *const *paths,
+                                 const cmd_spec_t *const *specs, size_t count,
+                                 module_origin origin)
+{
+    if (atomic_load(&workers) || count == 0 || count > 16)
+        return -1;
+    change->origin = origin;
+    size_t matched[16], loaded = 0;
+    for (size_t i = 0; i < slot_count; ++i) {
+        if (slots[i].package == NULL || strcmp(slots[i].package, package))
+            continue;
+        if (slots[i].origin != origin || strcmp(slots[i].version, version))
+            return 1;
+        size_t j = 0;
+        while (j < count && (slots[i].spec != specs[j] ||
+                             strcmp(slots[i].path, paths[j])))
+            ++j;
+        if (j == count || loaded == count)
+            return 1;
+        matched[loaded++] = i;
+    }
+    if (loaded != 0 && loaded != count)
+        return 1;
+    for (size_t i = 0; i < count; ++i) {
+        const cmd_spec_t *old = find_command(specs[i]->name);
+        if (module_runtime_external(specs[i]->name) ||
+            (old != NULL && (loaded == 0 || old != specs[i])))
+            return -1;
+    }
+    if (loaded == 0)
+        return slot_count + count > COMMAND_LIMIT ? -1 :
+            reserve_package(change, package, version, paths, specs, count);
+    change->visible = 1;
+    change->count = loaded;
+    memcpy(change->indices, matched, loaded * sizeof(matched[0]));
+    return 0;
+}
+
+/* Purpose: Match the library suffix of a registered command route.
+ * Args: slot and suffix after the package directory are borrowed.
+ * Rets: 1 if the suffix matches, 0 otherwise.
+ */
+static int route_command_suffix(const command_slot *slot, const char *suffix)
+{
+    if (strncmp(suffix, "/lib/", 5))
+        return 0;
+    const char *leaf = suffix + 5;
+    size_t name_length = strlen(slot->spec->name);
+    return !strncmp(leaf, slot->spec->name, name_length) &&
+           !strcmp(leaf + name_length, ".so");
+}
+
+/* Purpose: Match the command route under an exact package directory.
+ * Args: slot is a registered route; directory is the package directory.
+ * Rets: 1 if the path matches, 0 otherwise.
+ */
+static int route_from(const command_slot *slot, const char *directory)
+{
+    size_t length = strlen(directory);
+    return !strncmp(slot->path, directory, length) &&
+           route_command_suffix(slot, slot->path + length);
+}
+
+/* Purpose: Detect a restart boundary before opening replacement modules.
+ * Args: package, version and directory identify the requested release.
+ * Rets: 1 if a different release is mapped, 0 otherwise.
+ */
+int module_runtime_package_restart(const char *package, const char *version,
+                                   const char *directory, module_origin origin)
+{
+    for (size_t i = 0; i < slot_count; ++i)
+        if (slots[i].package && !strcmp(slots[i].package, package) &&
+            (slots[i].origin != origin || strcmp(slots[i].version, version) ||
+             !route_from(&slots[i], directory)))
+            return 1;
+    return 0;
+}
+
+/* Purpose: Prepare hiding only the matching installed package's visible set.
+ * Args: change is empty; identity and installed directory are borrowed.
+ * Rets: 0 prepared, 1 different release visible, -1 registry unavailable.
+ */
+int module_runtime_prepare_hide_exact(module_package_change *change,
+                                      const char *package, const char *version,
+                                      const char *directory)
+{
+    if (atomic_load(&workers))
+        return -1;
+    for (size_t i = 0; i < slot_count; ++i) {
+        if (!slots[i].visible || slots[i].package == NULL ||
+            strcmp(slots[i].package, package))
+            continue;
+        if (slots[i].origin != MODULE_ROUTE_INSTALLED ||
+            strcmp(slots[i].version, version) ||
+            !route_from(&slots[i], directory))
+            return 1;
+        if (change->count == 16)
+            return -1;
+        change->indices[change->count++] = i;
+    }
+    return 0;
+}
+
+/* Purpose: Prepare CLI remove of installed routes, even if pending differs.
+ * Args: change is empty; package and root identify the installed store.
+ * Rets: 0 prepared, -1 registry unavailable.
+ */
+int module_runtime_prepare_hide_installed(module_package_change *change,
+                                          const char *package,
+                                          const char *root)
+{
+    if (atomic_load(&workers))
+        return -1;
+    size_t root_length = strlen(root);
+    size_t package_length = strlen(package);
+    for (size_t i = 0; i < slot_count; ++i) {
+        const command_slot *slot = &slots[i];
+        if (!slot->visible || !slot->package ||
+            slot->origin != MODULE_ROUTE_INSTALLED ||
+            strcmp(slot->package, package))
+            continue;
+        if (strncmp(slot->path, root, root_length) ||
+            slot->path[root_length] != '/')
+            continue;
+        const char *leaf = slot->path + root_length + 1;
+        if (strncmp(leaf, package, package_length) ||
+            leaf[package_length] != '-')
+            continue;
+        const char *version = leaf + package_length + 1;
+        size_t version_length = strlen(slot->version);
+        if (strncmp(version, slot->version, version_length) ||
+            !route_command_suffix(slot, version + version_length))
+            continue;
+        if (change->count == 16)
+            return -1;
+        change->indices[change->count++] = i;
+    }
+    return 0;
 }
 
 /* Purpose: Borrow an unpublished single-command spec for package validation.
@@ -302,37 +540,21 @@ static int api_activate(void *context, const char *package, const char *version,
     (void)context;
     if (atomic_load(&workers) || package == NULL || version == NULL ||
         paths == NULL || names == NULL || count == 0 || count > 16 ||
-        slot_count + count > COMMAND_LIMIT)
+        (!publish && slot_count + count > COMMAND_LIMIT))
         return -1;
-    int loaded = 0;
-    for (size_t i = 0; i < slot_count; ++i)
-        if (slots[i].package && !strcmp(slots[i].package, package)) {
-            if (strcmp(slots[i].version, version) != 0 && publish)
+    if (publish)
+        for (size_t i = 0; i < slot_count; ++i)
+            if (slots[i].package && !strcmp(slots[i].package, package) &&
+                strcmp(slots[i].version, version))
                 return 1;
-            if (!strcmp(slots[i].version, version))
-                loaded = 1;
-        }
-    if (loaded && publish) {
-        for (size_t i = 0; i < slot_count; ++i)
-            if (slots[i].package && !strcmp(slots[i].package, package)) {
-                const cmd_spec_t *old = find_command(slots[i].spec->name);
-                if (module_runtime_external(slots[i].spec->name))
-                    return -1;
-                if (old != NULL && old != slots[i].spec)
-                    return -1;
-            }
-        for (size_t i = 0; i < slot_count; ++i)
-            if (slots[i].package && !strcmp(slots[i].package, package))
-                slots[i].visible = 1;
-        return 0;
-    }
-    const aishell_module_v1 *modules[16];
+    const cmd_spec_t *specs[16];
     for (size_t i = 0; i < count; ++i) {
+        const aishell_module_v1 *module;
         if (names[i] == NULL || module_runtime_external(names[i]) ||
-            inspect(paths[i], &modules[i]) != 0 ||
-            modules[i]->command_count != 1 ||
-            strcmp(modules[i]->commands[0]->name, names[i]) != 0)
+            inspect(paths[i], &module) != 0 || module->command_count != 1 ||
+            strcmp(module->commands[0]->name, names[i]) != 0)
             return -1;
+        specs[i] = module->commands[0];
         for (size_t j = 0; j < i; ++j)
             if (!strcmp(names[i], names[j]))
                 return -1;
@@ -343,15 +565,13 @@ static int api_activate(void *context, const char *package, const char *version,
     }
     if (!publish)
         return 0;
-    char *owner = strdup(package), *release = strdup(version);
-    if (owner == NULL || release == NULL) {
-        free(owner);
-        free(release);
-        return -1;
-    }
-    for (size_t i = 0; i < count; ++i)
-        slots[slot_count++] =
-            (command_slot){modules[i]->commands[0], owner, release, 1};
+    module_package_change change = {0};
+    int prepared = module_runtime_prepare_exact(&change, package, version,
+                                                paths, specs, count,
+                                                MODULE_ROUTE_INSTALLED);
+    if (prepared != 0)
+        return prepared;
+    module_runtime_finish_package(&change, 1);
     return 0;
 }
 
@@ -385,7 +605,26 @@ static aishell_host_v1 api = {sizeof(aishell_host_v1),
                                     api_identity,
                                     api_inspect_command,
                                     api_explicit,
+                                    NULL,
+                                    NULL,
                                     NULL};
+
+/* Purpose: Register the optional explicit-host selection provider.
+ * Args: provider is a process-lifetime callback.
+ * Rets: void.
+ */
+void module_runtime_set_pkg_select(int (*provider)(const char *, const char *))
+{
+    api.pkg_select = provider;
+}
+
+/* Purpose: Set the optional CLI install route transaction adapter.
+ * Args: provider is borrowed for process life. Rets: void.
+ */
+void module_runtime_set_pkg_install(const aishell_pkg_install_routes *provider)
+{
+    api.pkg_install_routes = provider;
+}
 
 /* Purpose: Set the explicit host provider before binding any module.
  * Args: provider is a process-lifetime callback.

@@ -115,7 +115,8 @@ pkg_native_install_status pkg_native_publish(const pkg_root *root, int source,
         int n = snprintf(staged_path, sizeof(staged_path), "%s/%s",
                          root->path, stage);
         if (n < 0 || (size_t)n >= sizeof(staged_path) ||
-            cli->preflight(staged_path, record))
+            cli->preflight(staged_path, root->path, final, record,
+                           cli->context))
             goto done;
     }
     if (renameat2(root->root, stage, root->root, final, RENAME_NOREPLACE))
@@ -142,6 +143,41 @@ done:
     return status;
 }
 
+/* Purpose: Install a validated record without selecting or loading.
+ * Args: fd and record are borrowed; release receives publication details.
+ * Rets: Rejected, installed, or published with a later error.
+ */
+static pkg_native_install_status install_record(int fd,
+                                              const pkg_record *record,
+                                              pkg_native_release *release)
+{
+    pkg_root root;
+    pkg_native_install_status status = PKG_NATIVE_REJECTED;
+    if (pkg_root_open(&root, 1) == 0)
+        status = pkg_native_publish(&root, fd, record, NULL, release);
+    if (pkg_root_close(&root) && status == PKG_NATIVE_INSTALLED)
+        return PKG_NATIVE_PUBLISHED_WITH_ERROR;
+    return status;
+}
+
+/* Purpose: Install from an open trusted bundle without selecting or loading.
+ * Args: source is borrowed; release is an output; errors is optional.
+ * Rets: Rejected, installed, or published with a later error.
+ */
+pkg_native_install_status pkg_native_install_fd(int source,
+                                                pkg_native_release *release,
+                                                FILE *errors)
+{
+    *release = (pkg_native_release){0};
+    pkg_record record = {0};
+    pkg_native_install_status status = PKG_NATIVE_REJECTED;
+    if (!pkg_install_disjoint(source) &&
+        pkg_native_record(source, &record, 0, errors) == PKG_RECORD_OK)
+        status = install_record(source, &record, release);
+    record_free(&record);
+    return status;
+}
+
 /* Purpose: Install without selecting, loading or consulting active state.
  * Args: source is borrowed; release is an output; errors is optional.
  * Rets: Rejected, installed, or published with a later error.
@@ -155,15 +191,9 @@ pkg_native_install_status pkg_native_install(const char *source,
     int fd = pkg_native_source_open(source, &record, errors);
     if (fd < 0)
         return PKG_NATIVE_REJECTED;
-
-    pkg_root root;
-    pkg_native_install_status status = PKG_NATIVE_REJECTED;
-    if (pkg_root_open(&root, 1) == 0)
-        status = pkg_native_publish(&root, fd, &record, NULL, release);
-    int source_closed = close(fd);
-    int root_closed = pkg_root_close(&root);
+    pkg_native_install_status status = install_record(fd, &record, release);
     record_free(&record);
-    if ((source_closed || root_closed) && status == PKG_NATIVE_INSTALLED)
+    if (close(fd) && status == PKG_NATIVE_INSTALLED)
         return PKG_NATIVE_PUBLISHED_WITH_ERROR;
     return status;
 }

@@ -26,7 +26,7 @@ class NativeTransactions(unittest.TestCase):
                    'src/cmd_metadata.c', 'src/module_usage.c',
                    'src/pkg_store.c', 'src/pkg_fs.c',
                    'src/pkg_json.c', 'src/pkg_schema.c', 'src/pkg_inventory.c',
-                   'src/pkg_list.c', 'src/pkg_native.c',
+                   'src/pkg_list.c', 'src/pkg_native.c', 'src/pkg_selection_core.c',
                    'tests/native_pkg_faults.c']
         wraps = ['module_pkg_run',
                  'write', 'fsync', 'close', 'renameat', 'renameat2', 'unlinkat']
@@ -59,7 +59,7 @@ class NativeTransactions(unittest.TestCase):
         self.addCleanup(self.tmp_case.cleanup)
         self.base = Path(self.tmp_case.name)
         self.home = self.base / 'home'
-        self.home.mkdir()
+        self.home.mkdir(mode=0o700)
         self.env = dict(os.environ, HOME=str(self.home), LC_ALL='C')
         self.source = self.base / 'newer'
         shutil.copytree(shared.PACKAGE, self.source)
@@ -94,8 +94,8 @@ class NativeTransactions(unittest.TestCase):
                          b'human selection bytes')
         self.assertEqual(sorted(p.name for p in self.root.glob('.tmp-*')),
                          ['.tmp-unknown'])
-        self.assertEqual(sorted(p.name for p in (self.root / '.active').glob('tmp-*')),
-                         ['tmp-unknown'])
+        self.assertEqual(sorted(p.name for p in (self.root / '.active').iterdir()),
+                         ['hello', 'tmp-unknown'])
 
     def fault_install(self, mode, index=None):
         self.env['AISHELL_NATIVE_FAULT'] = mode
@@ -159,6 +159,52 @@ class NativeTransactions(unittest.TestCase):
         self.assert_preserved('0.3.0')
         self.assertIn(b'selection committed', result.stderr)
         self.assertNotIn(b'Installed hello', result.stdout)
+
+    def explicit_install(self, fault=None, *, keep_prior=False):
+        source_catalog = Path(os.environ['AISHELL_TEST_CATALOG'])
+        data = json.loads(source_catalog.read_bytes())
+        pkg = next(p for p in data['packages'] if p['name'] == 'pkg')
+        bundle = self.base / pkg['path']
+        shutil.copytree(source_catalog.parent / pkg['path'], bundle)
+        shutil.copy2(self.release / 'modules/pkg.so', bundle / 'lib/pkg.so')
+        catalog = self.base / 'catalog.json'
+        catalog.write_text(json.dumps(dict(data, packages=[pkg])))
+        if fault is not None:
+            self.env['AISHELL_NATIVE_FAULT'] = fault
+        prefix = 'pkg use hello 0.2.0\n' if keep_prior else ''
+        return subprocess.run(
+            [ROOT / 'build/aishell', '--no-mcp', '--catalog', catalog,
+             '--load', 'pkg'], env=self.env, capture_output=True, timeout=10,
+            input=f'{prefix}pkg install {self.source}\nhello\n:quit\n'.encode())
+
+    def test_explicit_install_publishes_route_despite_release_close_error(self):
+        result = self.explicit_install('published-close')
+        self.assertIn(b'hit=1', result.stderr)
+        self.assertIn(b'live=0 fd=0', result.stderr)
+        self.assertIn(b'selection committed; close failed', result.stderr)
+        self.assertNotIn(b'Installed hello', result.stdout)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn(b'Hello, world!\n', result.stdout)
+        self.assert_preserved('0.3.0')
+
+    def test_explicit_install_discards_prepared_route_if_selection_fails(self):
+        result = self.explicit_install('selection-rename')
+        self.assertIn(b'hit=1', result.stderr)
+        self.assertIn(b'live=0 fd=0', result.stderr)
+        self.assertIn(b'release retained; selection failed', result.stderr)
+        self.assertIn(b'hello: unknown command', result.stderr)
+        self.assertEqual(result.returncode, 127, result)
+        self.assertTrue((self.root / 'hello-0.3.0/lib/hello.so').is_file())
+        self.assert_preserved()
+
+    def test_explicit_install_keeps_old_route_for_pending_replacement(self):
+        result = self.explicit_install('published-close', keep_prior=True)
+        self.assertIn(b'hit=1', result.stderr)
+        self.assertIn(b'restart required to load 0.3.0', result.stderr)
+        self.assertIn(b'selection committed; close failed', result.stderr)
+        self.assertIn(b'Hello, world!\n', result.stdout)
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_preserved('0.3.0')
 
     def test_use_pre_activation_faults_preserve_selection(self):
         self.cli('pkg', 'install', str(self.source))

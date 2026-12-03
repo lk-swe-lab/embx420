@@ -146,12 +146,13 @@ int pkg_dirs_disjoint(int first, int second)
     return ancestor_of(first, second) == 0 && ancestor_of(second, first) == 0;
 }
 
-/* Purpose: Reject source/managed-root overlap before any state mutation.
- * Args: source borrows an already no-follow opened source directory.
+/* Purpose: Check a directory against the managed root without creating it.
+ * Args: source is borrowed; staging_parent allows an ancestor of the store
+ *       because its new staging leaf must not already exist.
  * Rets: 0 disjoint, -1 overlap, unsafe HOME/parents or observation error.
  * Notes: Missing root suffixes are checked from their existing ancestors.
  */
-int pkg_install_disjoint(int source)
+static int store_disjoint(int source, int staging_parent)
 {
     const char *home = getenv("HOME");
     if (home == NULL || home[0] != '/')
@@ -162,7 +163,7 @@ int pkg_install_disjoint(int source)
     int result = -1;
     const char *parts[] = {".mysh", "pkgs"};
     for (size_t i = 0;; ++i) {
-        if (ancestor_of(source, fd) != 0)
+        if (!staging_parent && ancestor_of(source, fd) != 0)
             break;
         if (i == 2) {
             result = ancestor_of(fd, source) == 0 ? 0 : -1;
@@ -181,6 +182,24 @@ int pkg_install_disjoint(int source)
     if (close(fd) != 0)
         result = -1;
     return result;
+}
+
+/* Purpose: Reject source/managed-root overlap before any state mutation.
+ * Args: source borrows an already no-follow opened source directory.
+ * Rets: 0 disjoint, -1 otherwise.
+ */
+int pkg_install_disjoint(int source)
+{
+    return store_disjoint(source, 0);
+}
+
+/* Purpose: Reject an upload parent at or below the managed root.
+ * Args: parent borrows the verified run directory descriptor.
+ * Rets: 0 safe for creation of a new leaf, -1 overlap or observation error.
+ */
+int pkg_stage_parent_disjoint(int parent)
+{
+    return store_disjoint(parent, 1);
 }
 
 /* Purpose: Close the persistent lock and root descriptors.

@@ -12,7 +12,7 @@ import stat
 import sys
 import tempfile
 
-from build_modules import specifications
+from build_modules import CATALOG_ONLY, specifications
 from build_package import (command_name_valid, no_links, path_valid,
                            public_text, publish_directory, regular_read, require)
 
@@ -124,23 +124,26 @@ def payload(version):
         r'(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})',
         version) and all(int(p) <= 65535 for p in version.split('.')),
         'invalid version')
-    specs = list(specifications())
+    specs = list(specifications(include_catalog_only=True))
     names = [name for _, _, name in specs]
     require(len(names) == len(set(names)) and 'hello' in names,
             'duplicate or missing command specifications')
     require(all(command_name_valid(name) and path_valid(name + '-' + version)
                 for name in names), 'unsafe command or package filename')
-    paths = {name: ROOT / ('build/example-modules/hello.so' if name == 'hello'
-                           else 'build/modules/' + name + '.so') for name in names}
-    # Check both input inventories. The build stamp is not package content.
-    for directory, expected in (
-            (ROOT / 'build/modules', {name + '.so' for name in names if name != 'hello'}),
-            (ROOT / 'build/example-modules', {'hello.so'})):
+    paths = {}
+    # The build stamp is not package content.
+    for folder, group in (
+            ('modules', set(names) - CATALOG_ONLY - {'hello'}),
+            ('example-modules', {'hello'}),
+            ('catalog-modules', CATALOG_ONLY)):
+        directory = ROOT / 'build' / folder
+        expected = {name + '.so' for name in group}
         no_links(directory)
         for path in directory.iterdir():
             require(path.name in expected | {'.stamp'},
                     'unlisted module input: ' + str(path))
             regular_read(path, 16777216)
+        paths.update({name: directory / (name + '.so') for name in group})
     # Validate all input files before executing any native code.
     binaries = {name: regular_read(path, 16777216) for name, path in paths.items()}
     files, packages = {}, []
@@ -198,7 +201,8 @@ def build(args):
     output = args.output.absolute()
     no_links(output)
     # Do not publish over inputs or inside either input directory.
-    for source in (ROOT / 'build/modules', ROOT / 'build/example-modules', ROOT / 'src'):
+    for source in (ROOT / 'build/modules', ROOT / 'build/example-modules',
+                   ROOT / 'build/catalog-modules', ROOT / 'src'):
         source = source.absolute()
         require(output != source and output not in source.parents and
                 source not in output.parents, 'input/output ancestry overlap')

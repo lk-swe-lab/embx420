@@ -1,3 +1,7 @@
+/* Summary: Read the local catalog and handle package discovery and loading.
+ * Purpose: Separate listing available packages from loading their code.
+ */
+
 #define _GNU_SOURCE
 #include "host_catalog.h"   /* Host controls and local catalogue. */
 #include "module_runtime.h" /* Transactional module API. */
@@ -358,6 +362,7 @@ int host_catalog_load(const char *name)
         goto done;
     char storage[16][4096];
     const char *paths[16], *names[16];
+    const cmd_spec_t *specs[16];
     size_t count = 0;
     const aishell_host_v1 *api = module_runtime_api();
     for (const pj_value *p = pj_get(entry, "commands")->child; p; p = p->next) {
@@ -369,6 +374,13 @@ int host_catalog_load(const char *name)
         paths[count] = storage[count];
         names[count++] = p->text;
     }
+    char release[4096];
+    int n = snprintf(release, sizeof(release), "%s/%s", base,
+                     pkg_text(entry, "path"));
+    if (n < 0 || (size_t)n >= sizeof(release) ||
+        module_runtime_package_restart(name, record.version, release,
+                                       MODULE_ROUTE_CATALOG))
+        goto done;
     /* Conflict checks precede native inspection. Publication is atomic. */
     for (size_t i = 0; i < count; ++i) {
         const cmd_spec_t *old = api->find(api->context, names[i]);
@@ -386,9 +398,13 @@ int host_catalog_load(const char *name)
         if (spec == NULL || strcmp(spec->name, names[i]) ||
             !usage_matches(spec, metadata))
             goto done;
+        specs[i] = spec;
     }
-    result = api->activate(api->context, record.name, record.version, paths,
-                           names, count, 1) != 0;
+    module_package_change change = {0};
+    result = module_runtime_prepare_exact(&change, record.name, record.version,
+                                          paths, specs, count,
+                                          MODULE_ROUTE_CATALOG) != 0;
+    module_runtime_finish_package(&change, !result);
 done:
     if (fd >= 0 && close(fd))
         result = 1;
@@ -428,6 +444,7 @@ int host_catalog_help(void)
          "Catalogue listing reads data only.\n"
          "Local native modules are trusted.\n"
          "Use --external NAME=/absolute/path for a trusted executable.\n"
+         "Use --no-mcp to skip starting the private MCP listener.\n"
          "Repeat --external for more names. No PATH fallback is used.");
     return fflush(stdout) || ferror(stdout) ? 1 : 0;
 }

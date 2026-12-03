@@ -11,8 +11,8 @@ typedef enum {
     PKG_SELECTION_ABSENT = 1,
     PKG_SELECTION_INVALID = -1,
     PKG_SELECTION_FAILED = -2
-} pkg_selection_status;
-pkg_selection_status pkg_selection_read(int active, const char *name,
+} pkg_selection_read_status;
+pkg_selection_read_status pkg_selection_read(int active, const char *name,
                                         char **output);
 
 typedef int (*pkg_inventory_sink)(const pkg_list_row *, const pkg_record *,
