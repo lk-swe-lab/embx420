@@ -253,11 +253,18 @@ definition as CLI help. CLI and MCP use the same greeting function.
 Only this opt-in command uses the generated schema in this version.
 
 One peer and one pending reply are allowed. LF ends each frame; the payload
-limit is 4 KiB and the reply limit is 24 KiB including LF. Admission, MCP
-initialization, partial frames and pending writes have three-second limits.
+limit is 4 KiB and the reply limit is 24 KiB including LF.
+Use `:mcp timeout` to show the transport timeout. Its default is 3000 ms.
+With the service off, use `:mcp timeout MS` to set it (decimal 1–3000).
+For example, start with `--no-mcp`, enter `:mcp timeout 500`, then use
+`:mcp start RUN_DIR [WORKSPACE]`. The setting stays in this shell across
+stop and start. A new shell uses the default.
+
+The timeout applies separately to admission, MCP initialization, a partial
+frame, and a pending reply. It does not expire an initialized idle peer.
 The shell serves MCP between foreground commands, including while waiting for
 more input. A foreground command or a blocked filesystem call can delay the
-service; these limits do not interrupt that work.
+service; this timeout does not interrupt that work.
 
 Run `make test-mcp-transport` for the local suite. With SDK 2.0.0 already
 installed, run `make test-mcp-sdk MCP_PYTHON=/path/to/python`. No test installs

@@ -25,7 +25,9 @@
 #define RELAY_KEY "relay.token"
 #define AUTO_LEAF "am-XXXXXX"
 #define TOKEN_SIZE 32u
-#define STEP_MS 3000
+#define STEP_MS_MAX 3000
+
+static int step_ms = STEP_MS_MAX;
 
 static int directory = -1, workspace = -1, listener = -1, bound;
 
@@ -438,7 +440,7 @@ static void accept_peer(int64_t now)
         return;
     }
     peer.fd = fd;
-    peer.handshake_due = now + STEP_MS;
+    peer.handshake_due = now + step_ms;
 }
 
 /* Purpose: Close on EOF or a permanent socket error.
@@ -493,7 +495,7 @@ static void receive_frame(int64_t now)
     if (!progressed(got))
         return;
     if (!peer.used)
-        peer.io_due = now + STEP_MS;
+        peer.io_due = now + step_ms;
     peer.used += (size_t)got;
     if (peer.frame[peer.used - 1] != '\n') {
         if (peer.used == sizeof(peer.frame))
@@ -515,7 +517,7 @@ static void receive_frame(int64_t now)
     }
     if (peer.session.phase == MCP_READY)
         peer.handshake_due = 0;
-    peer.io_due = status == HOST_MCP_REPLY ? now + STEP_MS : 0;
+    peer.io_due = status == HOST_MCP_REPLY ? now + step_ms : 0;
 }
 
 /* Purpose: Send the private ACK or advance the single pending reply.
@@ -530,7 +532,7 @@ static void send_pending(int64_t now)
             if (upload_policy.directory >= 0)
                 peer.session.upload_policy = &upload_policy;
             peer.phase = FRAMES;
-            peer.handshake_due = now + STEP_MS;
+            peer.handshake_due = now + step_ms;
         }
         return;
     }
@@ -651,6 +653,36 @@ service_error:
     }
 }
 
+/* Purpose: Display or change the per-step transport timeout.
+ * Args: value is NULL to display, or a decimal timeout in milliseconds.
+ * Rets: Shell status (0 success, 1 operation failed, 2 invalid value).
+ */
+static int configure_timeout(const char *value)
+{
+    if (!value)
+        return printf("mcp: timeout %d ms\n", step_ms) < 0 ||
+               fflush(stdout) == EOF;
+    int ms = 0;
+    for (const char *digit = value; *digit; ++digit) {
+        if (*digit < '0' || *digit > '9')
+            goto invalid;
+        ms = ms * 10 + (*digit - '0');
+        if (ms > STEP_MS_MAX)
+            goto invalid;
+    }
+    if (!ms)
+        goto invalid;
+    if (listener >= 0) {
+        fputs("aishell: stop MCP before changing its timeout\n", stderr);
+        return 1;
+    }
+    step_ms = ms;
+    return 0;
+invalid:
+    fprintf(stderr, "aishell: MCP timeout must be 1 to %d ms\n", STEP_MS_MAX);
+    return 2;
+}
+
 /* Purpose: Dispatch a local MCP control.
  * Args: argc and argv describe the parsed control.
  * Rets: -1 if not an MCP control; otherwise shell status.
@@ -659,6 +691,8 @@ int host_mcp_control(int argc, char **argv)
 {
     if (strcmp(argv[0], ":mcp"))
         return -1;
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "timeout"))
+        return configure_timeout(argc == 3 ? argv[2] : NULL);
     if (argc == 2 && !strcmp(argv[1], "status"))
         return puts(listener < 0 ? "mcp: off" :
                     package_admin ? "mcp: on (package admin)" :
@@ -680,7 +714,7 @@ int host_mcp_control(int argc, char **argv)
             return start(argv[2], argc == 4 ? argv[3] : NULL, admin);
     }
     fputs("aishell: use :mcp start|start-admin RUN_DIR [WORKSPACE], "
-          ":mcp status, :mcp endpoint, or :mcp stop\n",
+          ":mcp status, :mcp endpoint, :mcp stop, or :mcp timeout [MS]\n",
           stderr);
     return 2;
 }

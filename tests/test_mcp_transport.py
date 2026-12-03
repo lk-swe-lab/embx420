@@ -1517,6 +1517,73 @@ class Transport(unittest.TestCase):
             peer.shutdown(socket.SHUT_WR)
             self.assertEqual(reader.read(), b'')
 
+    def test_operator_timeout_bounds_admission(self):
+        self.start_host()
+        self.local(b':mcp timeout 250\n')
+        self.start_service()
+        with self.connect() as peer:
+            peer.settimeout(1.5)
+            self.assert_closed(peer.recv)
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            self.assertEqual(self.rpc(peer, reader, 'ping')['result'], {})
+
+    def test_operator_timeout_bounds_initialization(self):
+        self.start_host()
+        self.local(b':mcp timeout 250\n')
+        self.start_service()
+        with self.admit() as peer:
+            peer.settimeout(1.5)
+            self.assert_closed(peer.recv)
+
+    def test_operator_timeout_bounds_partial_frame(self):
+        self.start_host()
+        self.local(b':mcp timeout 250\n')
+        self.start_service()
+        with self.admit() as peer, peer.makefile('rb') as reader:
+            self.ready(peer, reader)
+            self.assertEqual(self.rpc(peer, reader, 'ping')['result'], {})
+            peer.sendall(b'{')
+            peer.settimeout(1.5)
+            self.assert_closed(peer.recv)
+
+    def test_operator_timeout_is_process_local_and_requires_stop(self):
+        self.start_host()
+        self.local(b':mcp timeout\n')
+        self.output(b'mcp: timeout 3000 ms\n')
+        self.local(b':mcp timeout 1\n:mcp timeout\n')
+        self.output(b'mcp: timeout 1 ms\n')
+        self.local(b':mcp timeout 250\n')
+        self.start_service()
+        self.local(b':mcp timeout 1000\n:mcp timeout\n')
+        self.output(b'mcp: timeout 250 ms\n')
+        self.local(b':mcp stop\n:mcp timeout\n')
+        self.output(b'mcp: timeout 250 ms\n')
+        self.local(b':mcp timeout 3000\n:mcp timeout\n')
+        self.output(b'mcp: timeout 3000 ms\n')
+        self.local(b':mcp timeout 250\n:quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertIn(b'stop MCP before changing its timeout',
+                      self.child.stderr.read())
+        self.start_host()
+        self.local(b':mcp timeout\n')
+        self.output(b'mcp: timeout 3000 ms\n')
+
+    def test_operator_timeout_rejects_invalid_values_without_change(self):
+        self.start_host()
+        self.local(b':mcp timeout 500\n')
+        invalid = (b"''", b'0', b'3001', b'-1', b'+1', b'0x1', b'1ms',
+                   b"'1 '", b'99999999999999999999999999')
+        for value in invalid:
+            with self.subTest(value=value):
+                self.local(b':mcp timeout ' + value + b'\n:mcp timeout\n')
+                self.output(b'mcp: timeout 500 ms\n')
+        self.local(b':quit\n')
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertEqual(self.child.stderr.read().splitlines(),
+                         [b'aishell: MCP timeout must be 1 to 3000 ms'] *
+                         len(invalid))
+
     def test_frame_limit_and_truncated_eof(self):
         self.start_host()
         self.start_service()
