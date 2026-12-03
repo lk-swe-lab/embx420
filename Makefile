@@ -436,10 +436,12 @@ test-package: package-hello package-hello-legacy build/test_metadata
 
 # Host and package catalog are separate artifacts.
 .PHONY: catalog catalog-path release-shell test-host test-shell-release
-build/catalog-modules/echo.so: src/cmd_echo.c src/cmd_echo.h src/cmd_spec.h src/cmd_lines.c src/cmd_lines.h src/module_entry.c src/module_abi.h src/pkg_list.h src/execution_abi.h scripts/build_modules.py scripts/build_package.py Makefile | build
+CATALOG_ONLY_MODULES = build/catalog-modules/echo.so build/catalog-modules/socket-ping.so
+
+$(CATALOG_ONLY_MODULES) &: src/cmd_echo.c src/cmd_echo.h src/cmd_socket_ping.c src/cmd_socket_ping.h src/cmd_spec.h src/cmd_lines.c src/cmd_lines.h src/module_entry.c src/module_abi.h src/pkg_list.h src/execution_abi.h scripts/build_modules.py scripts/build_package.py Makefile | build
 	CC='$(CC)' CPPFLAGS='$(CPPFLAGS)' CFLAGS='$(CFLAGS)' LDFLAGS='$(LDFLAGS)' ARGTABLE3_CPPFLAGS='$(ARGTABLE3_CPPFLAGS)' ARGTABLE3_LDLIBS='$(ARGTABLE3_LDLIBS)' python3 scripts/build_modules.py --catalog-only --output build/catalog-modules
 
-catalog: build/modules/.stamp build/example-modules/hello.so build/catalog-modules/echo.so
+catalog: build/modules/.stamp build/example-modules/hello.so $(CATALOG_ONLY_MODULES)
 	python3 scripts/build_catalog.py --version $(CATALOG_VERSION) --output $(CATALOG_OUTPUT)
 
 catalog-path:
@@ -455,7 +457,14 @@ build/test_echo_sigpipe: tests/echo_sigpipe.c src/cmd_echo.c src/cmd_echo.h src/
 test-echo: week3 build/aishell build/main build/test_echo_sigpipe catalog
 	AISHELL_TEST_CATALOG='$(CATALOG_FILE)' python3 -B tests/test_echo.py -v
 
-test: test-echo
+test: test-echo test-socket-ping
+
+.PHONY: test-socket-ping
+test-socket-ping: build/aishell build/test_socket_ping_io catalog
+	AISHELL_TEST_CATALOG='$(CATALOG_FILE)' python3 -B tests/test_socket_ping.py -v
+
+build/test_socket_ping_io: tests/socket_ping_io.c src/cmd_socket_ping.c src/cmd_socket_ping.h src/cmd_spec.h Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ $(filter %.c,$^) -Wl,--wrap=send,--wrap=recv
 
 test-host: build/aishell catalog
 	python3 tests/test_empty_host.py
@@ -570,10 +579,10 @@ build:
 
 clean:
 	$(RM) -r build/bnfc
-	$(RM) build/mcp-relay build/mcp-relay-asan
+	$(RM) build/mcp-relay build/mcp-relay-asan build/test_socket_ping_io
 	$(RM) build/test-mcp-relay-drain build/test-mcp-relay-drain-asan
 	$(RM) build/test-mcp build/test-mcp-asan
-	$(RM) build/aishell build/modules/.stamp build/example-modules/hello.so build/catalog-modules/echo.so
+	$(RM) build/aishell build/modules/.stamp build/example-modules/hello.so $(CATALOG_ONLY_MODULES)
 	$(RM) build/test_package_shell_module build/pkg-tests/list build/pkg-tests/pkg build/pkg-tests/openat build/pkg-tests/module build/pkg-tests/json build/pkg-tests/json-sanitize
 	$(RM) build/hello build/export-hello build/test_metadata build/test_hello_module
 	$(RM) build/mv build/test_mv_module build/cmd_mv_test.o

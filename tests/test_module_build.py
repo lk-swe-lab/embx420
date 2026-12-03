@@ -42,7 +42,7 @@ class ModuleBuild(unittest.TestCase):
             shutil.copytree(ROOT / 'build' / name, self.base / 'build' / name)
         # Treat the copied products as current without rebuilding the fixture.
         for relative in ('modules/.stamp', 'example-modules/hello.so',
-                         'catalog-modules/echo.so'):
+                         'catalog-modules/echo.so', 'catalog-modules/socket-ping.so'):
             os.utime(self.base / 'build' / relative)
         env = dict(os.environ, MAKEFLAGS='', MFLAGS='', MAKEOVERRIDES='')
 

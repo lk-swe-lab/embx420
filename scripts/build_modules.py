@@ -10,7 +10,7 @@ import stat
 from build_package import no_links
 
 ROOT = Path(__file__).resolve().parents[1]
-CATALOG_ONLY = {'echo'}
+CATALOG_ONLY = {'echo', 'socket-ping'}
 
 
 def specifications(*, include_catalog_only=False):

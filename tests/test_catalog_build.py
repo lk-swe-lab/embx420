@@ -93,7 +93,7 @@ int main(void) {
                           ctypes.sizeof(builder.Command), builder.Module.commands.offset,
                           builder.Command.print_usage.offset])
 
-    def test_real_catalog_has_24_usage_only_bundles(self):
+    def test_real_catalog_has_25_usage_only_bundles(self):
         # Run a valid baseline without a missing-file/import error during RED.
         try:
             builder = importlib.import_module('build_catalog')
@@ -109,9 +109,9 @@ int main(void) {
             self.assertEqual(set(catalog), {'schema_version', 'packages'})
             self.assertEqual(catalog['schema_version'], 1)
             names = [p['name'] for p in catalog['packages']]
-            self.assertEqual(len(names), 24)
+            self.assertEqual(len(names), 25)
             self.assertEqual(names, sorted(set(names)))
-            self.assertTrue({'pkg', 'help', 'cd', 'echo', 'hello'} <= set(names))
+            self.assertTrue({'pkg', 'help', 'cd', 'echo', 'hello', 'socket-ping'} <= set(names))
             for package in catalog['packages']:
                 self.assertEqual(set(package), {'name', 'version', 'description',
                                                 'path', 'commands'})
@@ -190,7 +190,7 @@ aishell_module_entry_v1(const aishell_host_v1 *host) { (void)host; return &modul
                  '--output', output], cwd=root, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             catalog = json.loads((output / 'catalog.json').read_bytes())
-            self.assertEqual(len(catalog['packages']), 24)
+            self.assertEqual(len(catalog['packages']), 25)
             entries = {item['name']: item for item in catalog['packages']}
             self.assertNotIn('hello', entries)
             entry = entries['descriptor-check']
@@ -211,15 +211,16 @@ aishell_module_entry_v1(const aishell_host_v1 *host) { (void)host; return &modul
             self.assertEqual((bundle / 'lib/descriptor-check.so').read_bytes(),
                              binary.read_bytes())
 
-    def test_package_count_limit_includes_both_special_modules(self):
+    def test_package_count_limit_includes_all_special_modules(self):
         builder = importlib.import_module('build_catalog')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.copy_catalog_inputs(root)
             modules = root / 'build/modules'
             names = (modules / '.stamp').read_text().splitlines()
-            for count in (62, 63):
-                with self.subTest(total=count + 2):
+            for total in (64, 65):
+                count = total - 3  # hello, echo, socket-ping
+                with self.subTest(total=total):
                     while len(names) < count:
                         name = f'fixture-{len(names):02d}.so'
                         (modules / name).write_bytes(b'synthetic module')
@@ -234,7 +235,7 @@ aishell_module_entry_v1(const aishell_host_v1 *host) { (void)host; return &modul
 
                     with patch.object(builder, 'ROOT', root), patch.object(
                             builder, 'read_command', side_effect=command) as export:
-                        if count == 62:
+                        if total == 64:
                             builder.build(args)
                             index = json.loads((args.output / 'catalog.json').read_bytes())
                             self.assertEqual(len(index['packages']), 64)

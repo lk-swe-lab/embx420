@@ -128,7 +128,7 @@ def module_inputs():
     inventories = (
         ('modules', set(products), {'.stamp'}),
         ('example-modules', {'hello.so'}, set()),
-        ('catalog-modules', {'echo.so'}, set()),
+        ('catalog-modules', {'echo.so', 'socket-ping.so'}, set()),
     )
     # Match the host catalog's package limit before reading or loading DSOs.
     require(sum(len(expected) for _, expected, _ in inventories) <= 64,
