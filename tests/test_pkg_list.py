@@ -343,6 +343,70 @@ class PkgList(unittest.TestCase):
         selection.parent.rmdir()
         self.assertEqual(self.call([self.driver, '{}']), expected)
 
+    def test_native_pkg_help_covers_the_accepted_forms(self):
+        before = self.snapshot()
+        usage = self.cli('--help')
+        self.assertEqual(usage.splitlines()[:7], [
+            b'Usage: pkg list',
+            b'       pkg info NAME',
+            b'       pkg install [--] DIRECTORY',
+            b'       pkg use NAME VERSION',
+            b'       pkg remove NAME VERSION',
+            b'       pkg remove [--] NAME  (deactivate only)',
+            b'       pkg -h | --help',
+        ])
+        self.assertEqual(self.cli('-h'), usage)
+        self.assertEqual(self.call([*self.host, '--load', 'help', '--load',
+                                    'pkg', 'help', 'pkg']), usage)
+        item = next(p for p in json.loads(CATALOG.read_bytes())['packages']
+                    if p['name'] == 'pkg')
+        bundle = CATALOG.parent / item['path']
+        metadata = json.loads((bundle / 'metadata/commands.json').read_bytes())
+        self.assertEqual(metadata['commands'][0]['usage'].encode() + b'\n',
+                         usage)
+        self.assertIn(usage, (bundle / 'docs/pkg.md').read_bytes())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_native_pkg_syntax_errors_leave_store_unchanged(self):
+        self.install_two()
+        before = self.snapshot()
+        for args in ((), ('help',), ('--he',), ('-hh',), ('-h-',),
+                     ('--help', 'list'), ('--', 'list'), ('list', '--'),
+                     ('info',), ('info', '--', 'hello'), ('info', '-h'),
+                     ('install', ''), ('install', '--'), ('install', '-name'),
+                     ('install', '--', ''), ('install', 'directory', '--'),
+                     ('use', 'hello'), ('use', '--', 'hello', '8.1.2'),
+                     ('use', 'hello', '8.1'), ('remove', '--', '-name'),
+                     ('remove', 'hello', '8.1'),
+                     ('remove', '--', 'hello', '8.1.2'),
+                     ('remove', 'hello', '8.1.2', '--help')):
+            with self.subTest(args=args):
+                self.assertEqual(self.cli(*args, status=2, errors=(
+                    b'pkg: invalid arguments; use pkg --help\n')), b'')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_native_pkg_boundary_and_remove_forms_with_posix_getopt(self):
+        self.env['POSIXLY_CORRECT'] = '1'
+        item = next(p for p in json.loads(CATALOG.read_bytes())['packages']
+                    if p['name'] == 'hello')
+        version = item['version']
+        source = self.base / '--help with space'
+        shutil.copytree(CATALOG.parent / item['path'], source)
+        self.assertEqual(self.cli('install', '--', source.name),
+                         f'Installed hello {version}\n'.encode())
+        self.assertEqual(self.cli('list'), f'hello {version} active\n'.encode())
+        self.assertIn(b'Owned paths', self.cli('info', 'hello'))
+        for args in [('hello',), ('--', 'hello')]:
+            self.assertIn(b'deactivated', self.cli('remove', *args))
+            self.assertEqual(self.cli('list'),
+                             f'hello {version} retained\n'.encode())
+            self.assertEqual(self.cli('use', 'hello', version),
+                             f'Selected hello {version}\n'.encode())
+        self.cli('remove', 'hello')
+        self.assertEqual(self.cli('remove', 'hello', version),
+                         f'Removed hello {version}\n'.encode())
+        self.assertEqual(self.cli('list'), b'')
+
     def test_help_and_schema_are_views_of_the_same_operation(self):
         md, doc, schema = [self.call([self.driver, '--doc', str(i)])
                            for i in range(3)]

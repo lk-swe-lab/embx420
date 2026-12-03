@@ -1,14 +1,15 @@
 #define _GNU_SOURCE
-#include "cmd_pkg.h"      /* cmd_pkg_spec. */
 #include "module_abi.h"   /* Public host callbacks only. */
 #include "pkg_inventory.h" /* Native inventory and pkg list API. */
 #include "pkg_native.h"   /* Native lookup and publication. */
 #include "pkg_record.h"   /* record_free. */
 #include "pkg_selection_core.h" /* Native checks and selection writes. */
 #include "pkg_fs.h"       /* No-follow filesystem and root locking. */
+#include <argtable3.h>    /* Argument constructors, parsing, and cleanup. */
 #include <dirent.h>       /* fdopendir, readdir, closedir. */
 #include <errno.h>        /* errno, ENOENT, EEXIST. */
 #include <fcntl.h>        /* openat, O_*. */
+#include <getopt.h>       /* optarg, optind, opterr, optopt. */
 #include <stdlib.h>       /* free, getenv. */
 #include <string.h>       /* strcmp, strlen, strncmp, memcpy. */
 #include <unistd.h>       /* close. */
@@ -505,27 +506,179 @@ static int run_list(pkg_list_request request)
     return pkg_list_run(NULL, request, print_list_row, stdout, stderr);
 }
 
-/* Purpose: Print the local shared-module package grammar and trust boundary.
- * Args: out is borrowed.
+typedef enum { NO_OPERAND, NAME, VERSION, DIRECTORY } pkg_operand;
+typedef enum { LIST, INFO, INSTALL, USE, REMOVE_EXACT, DEACTIVATE, HELP }
+    pkg_action;
+
+typedef struct {
+    const char *verb;
+    pkg_operand operands[2];
+    int boundary;
+} pkg_form;
+
+static const pkg_form forms[] = {
+    [LIST] = {pkg_list_verb, {NO_OPERAND, NO_OPERAND}, 0},
+    [INFO] = {"info", {NAME, NO_OPERAND}, 0},
+    [INSTALL] = {"install", {DIRECTORY, NO_OPERAND}, 1},
+    [USE] = {"use", {NAME, VERSION}, 0},
+    [REMOVE_EXACT] = {"remove", {NAME, VERSION}, 0},
+    [DEACTIVATE] = {"remove", {NAME, NO_OPERAND}, 1},
+    [HELP] = {NULL, {NO_OPERAND, NO_OPERAND}, 0},
+};
+static const char *const operand_labels[] = {
+    [NAME] = "NAME", [VERSION] = "VERSION", [DIRECTORY] = "DIRECTORY",
+};
+static const char short_help[] = "-h";
+static const char long_help[] = "--help";
+
+/* Purpose: Print native pkg syntax from the same forms used for parsing.
+ * Args: out is a borrowed stream.
  * Rets: void.
  */
 void module_pkg_usage(FILE *out)
 {
-    fprintf(out, "Usage: %s\n       pkg info NAME\n"
-            "       pkg install [--] DIRECTORY\n"
-            "       pkg use NAME VERSION\n       pkg remove NAME VERSION\n"
-            "       pkg remove [--] NAME  (deactivate only)\n"
-            "Local trusted schema-2/3 .so packages only; no downloads.\n"
-            "Info lists owned paths relative to each installed package.\n"
-            "Install selects a new immutable version and retains old versions.\n"
-            "Use selects a retained version for rollback. Loaded replacements\n"
-            "require shell restart. Exact remove deletes an inactive version.\n"
-            "Native modules run in this process, not in a sandbox.\n"
-            "Executable-only schema-1 packages are explicitly unsupported.\n",
-            pkg_list_usage);
+    for (pkg_action action = LIST; action <= HELP; ++action) {
+        const pkg_form *form = &forms[action];
+        fprintf(out, "%spkg ", action == LIST ? "Usage: " : "       ");
+        if (action == HELP)
+            fprintf(out, "%s | %s", short_help, long_help);
+        else {
+            fputs(form->verb, out);
+            if (form->boundary)
+                fputs(" [--]", out);
+            for (size_t i = 0; i < 2 && form->operands[i]; ++i)
+                fprintf(out, " %s", operand_labels[form->operands[i]]);
+            if (action == DEACTIVATE)
+                fputs("  (deactivate only)", out);
+        }
+        fputc('\n', out);
+    }
+    fputs("Local trusted schema-2/3 .so packages only; no downloads.\n"
+          "Info lists owned paths relative to each installed package.\n"
+          "Install selects a new immutable version and retains old versions.\n"
+          "Use selects a retained version for rollback. Loaded replacements\n"
+          "require shell restart. Exact remove deletes an inactive version.\n"
+          "Native modules run in this process, not in a sandbox.\n"
+          "Executable-only schema-1 packages are explicitly unsupported.\n",
+          out);
 }
 
-/* Purpose: Dispatch exact local package alternatives with borrowed argv.
+/* Purpose: Check the value of one parsed operand.
+ * Args: kind selects the validation rule; value is borrowed.
+ * Rets: Nonzero if valid.
+ */
+static int operand_valid(pkg_operand kind, const char *value)
+{
+    switch (kind) {
+    case NAME:
+        return pkg_name_valid(value);
+    case VERSION:
+        return pkg_native_version_valid(value);
+    case DIRECTORY:
+        return *value != '\0';
+    default:
+        return 0;
+    }
+}
+
+/* Purpose: Parse a matching verb or exact help flag with Argtable3.
+ * Args: action selects the form; argc/argv are validated borrowed tokens;
+ *       operands receives borrowed values on success.
+ * Rets: 0 match, 1 allocation failure, 2 no match.
+ * Notes: Parse a private argv. Preserve the public getopt variables.
+ */
+static int parse_form(pkg_action action, int argc, char **argv,
+                      const char **operands)
+{
+    const pkg_form *form = &forms[action];
+    char boundary[] = "--";
+    char *copy[5] = {argv[0], boundary};
+    void *table[3] = {0};
+    struct arg_str *fields[2] = {0};
+    size_t n = 0;
+    int count = 2;
+    if (action == HELP) {
+        if (argc != 2 || (strcmp(argv[1], short_help) &&
+                          strcmp(argv[1], long_help)))
+            return 2;
+        copy[1] = argv[1];
+        table[n++] = arg_lit1(short_help + 1, long_help + 2, NULL);
+    } else {
+        if (strcmp(argv[1], form->verb))
+            return 2;
+        int first = 2;
+        if (first < argc && argv[first][0] == '-') {
+            if (!form->boundary || strcmp(argv[first], boundary))
+                return 2;
+            ++first;
+        }
+        /* The private delimiter keeps all operands positional, including
+         * paths that start with '-', in both getopt modes. */
+        for (int i = first; i < argc; ++i)
+            copy[count++] = argv[i];
+        for (; n < 2 && form->operands[n]; ++n) {
+            fields[n] = arg_str1(NULL, NULL, operand_labels[form->operands[n]],
+                                 NULL);
+            table[n] = fields[n];
+        }
+    }
+    table[n] = arg_end(1);
+    int status = 1;
+    if (arg_nullcheck(table) == 0) {
+        char *saved_optarg = optarg;
+        int saved_optind = optind, saved_opterr = opterr, saved_optopt = optopt;
+        status = arg_parse(count, copy, table) == 0 ? 0 : 2;
+        optarg = saved_optarg;
+        optind = saved_optind;
+        opterr = saved_opterr;
+        optopt = saved_optopt;
+        if (status == 0 && action != HELP)
+            for (size_t i = 0; i < n; ++i) {
+                operands[i] = fields[i]->sval[0];
+                if (!operand_valid(form->operands[i], operands[i])) {
+                    status = 2;
+                    break;
+                }
+            }
+    }
+    arg_freetable(table, n + 1);
+    return status;
+}
+
+/* Purpose: Execute a parsed native package request.
+ * Args: action selects the operation; operands borrows validated values.
+ * Rets: 0 success, nonzero operational failure.
+ */
+static int dispatch(pkg_action action, const char **operands)
+{
+    switch (action) {
+    case LIST:
+        return run_list(PKG_LIST_EMPTY);
+    case INFO:
+        return pkg_inventory_walk(operands[0], print_info, stdout, stderr);
+    case INSTALL:
+        return install(operands[0]);
+    case USE:
+        return select_version(operands[0], operands[1]);
+    case REMOVE_EXACT: {
+        if (host->size < offsetof(aishell_host_v1, pkg_remove) +
+                             sizeof(host->pkg_remove) || !host->pkg_remove)
+            return failure("exact removal needs the current aishell host");
+        int status = host->pkg_remove(operands[0], operands[1]);
+        if (!status)
+            printf("Removed %s %s\n", operands[0], operands[1]);
+        return status;
+    }
+    case DEACTIVATE:
+        return select_version(operands[0], NULL);
+    case HELP:
+        module_pkg_usage(stdout);
+        return 0;
+    }
+    return 1;
+}
+
+/* Purpose: Parse and dispatch native pkg without changing caller arguments.
  * Args: argc/argv borrow invocation tokens through this call only.
  * Rets: 0 success, 1 state/validation/I/O failure, 2 syntax.
  */
@@ -536,58 +689,29 @@ int module_pkg_run(int argc, char **argv)
     for (int i = 0; i < argc; ++i)
         if (argv[i] == NULL)
             return 2;
-    int status = -1;
-    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
-        module_pkg_usage(stdout);
-        status = 0;
-    } else if (argc >= 2 && !strcmp(argv[1], pkg_list_verb)) {
-        pkg_list_request request;
-        if (pkg_list_normalize((size_t)(argc - 2), &request))
-            goto syntax;
-        status = run_list(request);
-    } else if (argc == 3 && !strcmp(argv[1], "info") &&
-               pkg_name_valid(argv[2])) {
-        status = pkg_inventory_walk(argv[2], print_info, stdout, stderr);
-    } else if (argc == 4 && !strcmp(argv[1], "use") &&
-               pkg_name_valid(argv[2]) && pkg_native_version_valid(argv[3])) {
-        status = select_version(argv[2], argv[3]);
-    } else if (argc == 4 && !strcmp(argv[1], "remove") &&
-               pkg_name_valid(argv[2]) && pkg_native_version_valid(argv[3])) {
-        if (host->size < offsetof(aishell_host_v1, pkg_remove) +
-                             sizeof(host->pkg_remove) || !host->pkg_remove) {
-            failure("exact removal needs the current aishell host");
+    if (argc < 2 || argc > 4)
+        goto syntax;
+    for (pkg_action action = LIST; action <= HELP; ++action) {
+        const char *operands[2] = {0};
+        int status = parse_form(action, argc, argv, operands);
+        if (status == 2)
+            continue;
+        if (status == 1) {
+            failure("argument allocation failed");
             return 1;
         }
-        status = host->pkg_remove(argv[2], argv[3]);
-        if (!status)
-            printf("Removed %s %s\n", argv[2], argv[3]);
-    } else if (argc >= 3 && argc <= 4 &&
-               (!strcmp(argv[1], "install") || !strcmp(argv[1], "remove"))) {
-        if (argc == 4 && strcmp(argv[2], "--"))
-            goto syntax;
-        const char *operand = argv[argc - 1];
-        if (!*operand || (argc == 3 && *operand == '-'))
-            goto syntax;
-        if (!strcmp(argv[1], "install"))
-            status = install(operand);
-        else if (pkg_name_valid(operand))
-            status = select_version(operand, NULL);
-        else
-            goto syntax;
-    } else {
-        goto syntax;
+        status = dispatch(action, operands);
+        if (!status && !shared_selection() &&
+            (!explicit_only() || action == INSTALL || action == USE ||
+             action == REMOVE_EXACT || action == DEACTIVATE))
+            pkg_refresh();
+        if (fflush(stdout) || ferror(stdout)) {
+            clearerr(stdout);
+            failure("output failed; a reported mutation may be committed");
+            return 1;
+        }
+        return status ? 1 : 0;
     }
-    if (!status && !shared_selection() &&
-        (!explicit_only() || (argc >= 3 && (!strcmp(argv[1], "install") ||
-                                            !strcmp(argv[1], "use") ||
-                                            !strcmp(argv[1], "remove")))))
-        pkg_refresh();
-    if (fflush(stdout) || ferror(stdout)) {
-        clearerr(stdout);
-        failure("output failed; a reported mutation may be committed");
-        return 1;
-    }
-    return status ? 1 : 0;
 syntax:
     fputs("pkg: invalid arguments; use pkg --help\n", stderr);
     return 2;
