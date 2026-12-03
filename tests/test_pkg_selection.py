@@ -75,6 +75,38 @@ class ExactSelection(unittest.TestCase):
         self.assertEqual(result.returncode, status, result)
         return result
 
+    def test_info_reports_owned_paths_for_each_installed_release(self):
+        self.run_pkg('install', str(PACKAGE))
+        other = self.fixture / 'other-source'
+        shutil.copytree(PACKAGE, other)
+        extra = 'share/note.txt'
+        (other / extra).parent.mkdir(mode=0o700)
+        (other / extra).write_text('Installed note\n', encoding='utf-8')
+        (other / extra).chmod(0o644)
+        for name in ('pkg.json', 'metadata/commands.json'):
+            path = other / name
+            data = json.loads(path.read_bytes())
+            data['version'] = '0.3.0'
+            if name == 'pkg.json':
+                data['files'].append(extra)
+            path.write_text(json.dumps(data), encoding='utf-8')
+        self.run_pkg('install', str(other))
+        (self.store / 'unowned.txt').write_text('Not a package file\n',
+                                               encoding='utf-8')
+
+        info = self.run_pkg('info', 'hello')
+        self.assertEqual(info.stderr, '')
+        details = ['Description: Print a greeting.', 'Commands: hello',
+                   'Owned paths (relative to package):', '  pkg.json',
+                   '  docs/hello.md', '  lib/hello.so',
+                   '  metadata/commands.json']
+        retained = ['hello 0.2.0 retained', *details]
+        active = ['hello 0.3.0 active', *details, f'  {extra}']
+        lines = info.stdout.splitlines()
+        expected = (retained + active if lines[:1] == retained[:1]
+                    else active + retained)
+        self.assertEqual(lines, expected)
+
     def test_remove_exact_release_preserves_other_versions_and_source(self):
         self.run_pkg('install', str(PACKAGE))
         self.run_pkg('remove', 'hello')  # Existing deactivation route.

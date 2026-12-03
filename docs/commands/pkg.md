@@ -49,6 +49,9 @@ actual captured output, use the [catalog demo](../../demo/README.md).
   replacement or overwriting an installed version directory.
 - Install selects the new version and retains older ones. List/info mark every
   retained version `active` or `retained`; active means persisted selection.
+  `pkg info NAME` also lists the paths owned by each installed version:
+  `pkg.json` and the files listed in that manifest, relative to the package
+  directory. This list does not verify that the version can be removed.
   `pkg use NAME VERSION` selects an installed retained version for rollback.
 - If another version was already published in this process, selection persists
   but the old callbacks stay until restart; a diagnostic says restart required.

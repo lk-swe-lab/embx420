@@ -485,7 +485,10 @@ static int print_info(const pkg_list_row *row, const pkg_record *record,
     const pj_value *names = pj_get(record->manifest, "commands");
     for (const pj_value *p = names->child; p; p = p->next)
         fprintf(out, " %s", p->text);
-    fputc('\n', out);
+    fputs("\nOwned paths (relative to package):\n  pkg.json\n", out);
+    const pj_value *files = pj_get(record->manifest, "files");
+    for (const pj_value *p = files->child; p; p = p->next)
+        fprintf(out, "  %s\n", p->text);
     return 0;
 }
 
@@ -513,6 +516,7 @@ void module_pkg_usage(FILE *out)
             "       pkg use NAME VERSION\n       pkg remove NAME VERSION\n"
             "       pkg remove [--] NAME  (deactivate only)\n"
             "Local trusted schema-2/3 .so packages only; no downloads.\n"
+            "Info lists owned paths relative to each installed package.\n"
             "Install selects a new immutable version and retains old versions.\n"
             "Use selects a retained version for rollback. Loaded replacements\n"
             "require shell restart. Exact remove deletes an inactive version.\n"
