@@ -317,6 +317,9 @@ static int install(const char *source)
         .select = install_select,
         .context = &selection,
         .sequence = &sequence,
+        .mark_owned = host->size >= offsetof(aishell_host_v1, pkg_remove) +
+                                    sizeof(host->pkg_remove) &&
+                      host->pkg_remove != NULL,
     };
     pkg_native_install_status status = PKG_NATIVE_REJECTED;
 
@@ -507,11 +510,12 @@ void module_pkg_usage(FILE *out)
 {
     fprintf(out, "Usage: %s\n       pkg info NAME\n"
             "       pkg install [--] DIRECTORY\n"
-            "       pkg use NAME VERSION\n       pkg remove [--] NAME\n"
+            "       pkg use NAME VERSION\n       pkg remove NAME VERSION\n"
+            "       pkg remove [--] NAME  (deactivate only)\n"
             "Local trusted schema-2/3 .so packages only; no downloads.\n"
             "Install selects a new immutable version and retains old versions.\n"
             "Use selects a retained version for rollback. Loaded replacements\n"
-            "require shell restart. Remove hides commands, retains versions.\n"
+            "require shell restart. Exact remove deletes an inactive version.\n"
             "Native modules run in this process, not in a sandbox.\n"
             "Executable-only schema-1 packages are explicitly unsupported.\n",
             pkg_list_usage);
@@ -543,6 +547,16 @@ int module_pkg_run(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "use") &&
                pkg_name_valid(argv[2]) && pkg_native_version_valid(argv[3])) {
         status = select_version(argv[2], argv[3]);
+    } else if (argc == 4 && !strcmp(argv[1], "remove") &&
+               pkg_name_valid(argv[2]) && pkg_native_version_valid(argv[3])) {
+        if (host->size < offsetof(aishell_host_v1, pkg_remove) +
+                             sizeof(host->pkg_remove) || !host->pkg_remove) {
+            failure("exact removal needs the current aishell host");
+            return 1;
+        }
+        status = host->pkg_remove(argv[2], argv[3]);
+        if (!status)
+            printf("Removed %s %s\n", argv[2], argv[3]);
     } else if (argc >= 3 && argc <= 4 &&
                (!strcmp(argv[1], "install") || !strcmp(argv[1], "remove"))) {
         if (argc == 4 && strcmp(argv[2], "--"))

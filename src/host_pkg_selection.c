@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 #include "host_pkg_selection.h" /* Requests and statuses. */
+#include "host_catalog.h"       /* host_catalog_protects. */
 #include "module_runtime.h"     /* Registry preparation and publication. */
 #include "pkg_inventory.h"      /* Native tokens and selection reads. */
 #include "pkg_native.h"         /* Exact retained-release lookup. */
@@ -286,7 +287,19 @@ static void finish_install(void *ticket, int committed)
     free(ticket);
 }
 
-/* Purpose: Enable the selection adapter in the explicit host.
+/* Purpose: Remove an exact release without changing selection or routes.
+ * Args: name and version borrow tokens. Rets: 0 removed, -1 failed.
+ */
+static int remove_cli(const char *name, const char *version)
+{
+    if (module_runtime_package_mapped(name, version)) {
+        fputs("pkg: release mapped in this shell; use a fresh shell\n", stderr);
+        return -1;
+    }
+    return pkg_native_remove(name, version, host_catalog_protects, stderr);
+}
+
+/* Purpose: Enable local package adapters in the explicit host.
  * Args: none.
  * Rets: void.
  */
@@ -297,4 +310,5 @@ void host_pkg_selection_enable(void)
     };
     module_runtime_set_pkg_select(select_cli);
     module_runtime_set_pkg_install(&install);
+    module_runtime_set_pkg_remove(remove_cli);
 }

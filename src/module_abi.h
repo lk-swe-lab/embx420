@@ -42,6 +42,8 @@ typedef struct aishell_host_v1 {
     int (*pkg_select)(const char *name, const char *version);
     /* Optional tail: check size before preparing CLI install routes. */
     const aishell_pkg_install_routes *pkg_install_routes;
+    /* Optional local-only removal of one exact, inactive release. */
+    int (*pkg_remove)(const char *name, const char *version);
 } aishell_host_v1;
 
 typedef struct aishell_module_v1 {

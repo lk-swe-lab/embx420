@@ -9,10 +9,12 @@
 #include "pkg_record.h"     /* Complete data-only bundle validation. */
 #include "pkg_schema.h"     /* Decoded field access. */
 #include "pkg_fs.h"         /* No-follow bounded file access. */
+#include <fcntl.h>          /* AT_SYMLINK_NOFOLLOW. */
 #include <errno.h>          /* errno, ENOENT. */
 #include <stdio.h>          /* Streams and formatting. */
 #include <stdlib.h>         /* getenv, free, strdup, qsort. */
 #include <string.h>         /* String comparisons and path splitting. */
+#include <sys/stat.h>       /* fstat, struct stat. */
 #include <unistd.h>         /* readlink, close. */
 
 static pj_value *catalog;
@@ -165,6 +167,43 @@ int host_catalog_init(const char *file)
 
 /* Purpose: Query mode. Args: none. Rets: catalogue initialized flag. */
 int host_catalog_ready(void) { return ready; }
+
+/* Purpose: Refuse to remove a bundle in the current catalog.
+ * Args: release borrows the pinned installed directory.
+ * Rets: Nonzero for overlap or an unverified directory identity.
+ */
+int host_catalog_protects(int release)
+{
+    if (catalog == NULL)
+        return 0;
+    struct stat installed;
+    if (fstat(release, &installed) != 0)
+        return 1;
+    const pj_value *packages = pj_get(catalog, "packages");
+    for (const pj_value *p = packages->child; p; p = p->next) {
+        const char *path = pkg_text(p, "path");
+        struct stat named, pinned;
+        if (fstatat(directory, path, &named, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT)
+                continue;
+            return 1;
+        }
+        if (!S_ISDIR(named.st_mode) ||
+            (named.st_dev == installed.st_dev &&
+             named.st_ino == installed.st_ino))
+            return 1;
+        int fd = pkg_child_dir(directory, path, 0, 0);
+        if (fd < 0)
+            return 1;
+        int verified = fstat(fd, &pinned) == 0 &&
+                       named.st_dev == pinned.st_dev &&
+                       named.st_ino == pinned.st_ino &&
+                       pkg_dirs_disjoint(release, fd);
+        if (close(fd) != 0 || !verified)
+            return 1;
+    }
+    return 0;
+}
 
 /* Purpose: Escape JSON bytes. Args: borrowed text. Rets: void. */
 static void text_write(const char *text)

@@ -267,8 +267,8 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
                         '-Isrc', '-Ibuild/module-deps/argtable3/include',
                         str(source), *['src/' + s for s in sources],
                         '-Lbuild/module-deps/argtable3/lib', '-largtable3',
-                        '-lm', '-o', str(self.home / entry['path'] /
-                                        'lib/pkg.so')], cwd=ROOT, check=True)
+                        '-lm', '-lcrypto', '-o',
+                        str(self.home / entry['path'] / 'lib/pkg.so')], cwd=ROOT, check=True)
         return entry
 
     def test_pkg_schema3_install_loads_only_touched_target(self):

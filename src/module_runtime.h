@@ -16,6 +16,8 @@ void module_runtime_set_explicit(int enabled);
 int module_runtime_is_explicit(void);
 void module_runtime_set_pkg_list(pkg_list_provider provider);
 void module_runtime_set_pkg_select(int (*provider)(const char *, const char *));
+void module_runtime_set_pkg_remove(int (*provider)(const char *, const char *));
+int module_runtime_package_mapped(const char *package, const char *version);
 void module_runtime_set_pkg_install(const aishell_pkg_install_routes *provider);
 void module_runtime_refresh(void);
 void module_runtime_status(int previous);

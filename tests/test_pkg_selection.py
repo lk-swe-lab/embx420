@@ -59,10 +59,247 @@ class ExactSelection(unittest.TestCase):
         else:
             self.assertIn(error_contains, result.stderr)
         self.assertEqual(result.stdout, expected)
+        return result
 
     def check_selection(self, expected):
         entries = {p.name: p.read_bytes() for p in self.active.iterdir()}
         self.assertEqual(entries, {'hello': expected} if expected else {})
+
+    def run_pkg(self, *args, status=0, catalog=None):
+        result = subprocess.run(
+            [BUILD / 'aishell', '--no-mcp', '--catalog',
+             catalog or os.environ['AISHELL_TEST_CATALOG'],
+             '--load', 'pkg', 'pkg', *args],
+            cwd=self.fixture, env=self.env, capture_output=True, text=True,
+            timeout=10)
+        self.assertEqual(result.returncode, status, result)
+        return result
+
+    def test_remove_exact_release_preserves_other_versions_and_source(self):
+        self.run_pkg('install', str(PACKAGE))
+        self.run_pkg('remove', 'hello')  # Existing deactivation route.
+        other = self.fixture / 'other-source'
+        shutil.copytree(PACKAGE, other)
+        for name in ('pkg.json', 'metadata/commands.json'):
+            path = other / name
+            data = json.loads(path.read_bytes())
+            data['version'] = '0.3.0'
+            path.write_text(json.dumps(data), encoding='utf-8')
+        self.run_pkg('install', str(other))
+        release = self.store / 'hello-0.2.0'
+        kept = self.store / 'hello-0.3.0'
+        unrelated = self.store / 'personal.txt'
+        unrelated.write_bytes(b'keep this file')
+
+        def files(directory):
+            return {p: (p.stat().st_ino, p.read_bytes())
+                    for p in directory.rglob('*') if p.is_file()}
+
+        before = (files(kept), files(PACKAGE), files(other))
+        self.assertTrue((release / 'pkg.json').is_file())
+        result = self.run_pkg('remove', 'hello', '0.2.0')
+        self.assertEqual(result.stdout, 'Removed hello 0.2.0\n')
+        self.assertFalse(release.exists())
+        self.check_selection(b'0.3.0')
+        self.assertEqual((files(kept), files(PACKAGE), files(other)), before)
+        self.assertEqual(unrelated.read_bytes(), b'keep this file')
+        listing = self.run_pkg('list').stdout
+        self.assertIn('hello 0.3.0 active', listing)
+        self.assertNotIn('hello 0.2.0', listing)
+        self.assertNotIn('0.2.0', self.run_pkg('info', 'hello').stdout)
+
+    def test_remove_exact_rejects_modified_missing_and_unowned_files(self):
+        outside = self.fixture / 'outside'
+        outside.write_bytes(b'not installed')
+        for index, mutation in enumerate(('changed', 'missing', 'extra',
+                                          'symlink', 'hardlink', 'manifest')):
+            with self.subTest(mutation=mutation):
+                home = self.fixture / f'home-{index}'
+                home.mkdir(mode=0o700)
+                self.env['HOME'] = str(home)
+                self.run_pkg('install', str(PACKAGE))
+                self.run_pkg('remove', 'hello')
+                root = home / '.mysh/pkgs'
+                release = root / 'hello-0.2.0'
+                target = release / 'docs/hello.md'
+                if mutation == 'changed':
+                    original = target.read_bytes()
+                    old = target.stat()
+                    target.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                    os.utime(target, ns=(old.st_atime_ns, old.st_mtime_ns))
+                elif mutation == 'missing':
+                    target.unlink()
+                elif mutation == 'extra':
+                    (release / 'docs/extra').write_bytes(b'keep me')
+                elif mutation == 'symlink':
+                    target.unlink()
+                    target.symlink_to(outside)
+                elif mutation == 'hardlink':
+                    target.unlink()
+                    os.link(outside, target)
+                else:
+                    manifest = release / 'pkg.json'
+                    manifest.write_bytes(manifest.read_bytes() + b' ')
+
+                def contents():
+                    return {p: (p.lstat().st_ino, p.lstat().st_ctime_ns,
+                                os.readlink(p) if p.is_symlink() else
+                                p.read_bytes()) for p in release.rglob('*')
+                            if p.is_symlink() or p.is_file()}
+
+                before = contents()
+                result = self.run_pkg('remove', 'hello', '0.2.0', status=1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('missing, changed or not owned', result.stderr)
+                self.assertEqual(contents(), before)
+                self.assertFalse(list(root.glob('.removed-*')))
+                self.assertEqual(outside.read_bytes(), b'not installed')
+
+    def test_remove_exact_rejects_active_or_invalid_selection(self):
+        self.run_pkg('install', str(PACKAGE))
+        selected = self.active / 'hello'
+        release = self.store / 'hello-0.2.0'
+        for spelling in (b'0.2.0', b'invalid'):
+            with self.subTest(spelling=spelling):
+                if selected.read_bytes() != spelling:
+                    selected.write_bytes(spelling)
+                result = self.run_pkg('remove', 'hello', '0.2.0', status=1)
+                self.assertIn('active or the selection is unsafe', result.stderr)
+                self.check_selection(spelling)
+                self.assertTrue((release / 'pkg.json').is_file())
+
+    def test_remove_exact_rejects_release_without_ownership_stamp(self):
+        self.install(PACKAGE, 'hello', '0.2.0')
+        release = self.store / 'hello-0.2.0'
+        manifest = release / 'pkg.json'
+        before = manifest.read_bytes()
+        result = self.run_pkg('remove', 'hello', '0.2.0', status=1)
+        self.assertIn('missing, changed or not owned', result.stderr)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertFalse(self.active.exists())
+
+    def test_remove_exact_preserves_unloaded_bundle_in_current_catalog(self):
+        self.run_pkg('install', str(PACKAGE))
+        self.run_pkg('remove', 'hello')
+        standard = Path(os.environ['AISHELL_TEST_CATALOG'])
+        entries = json.loads(standard.read_bytes())['packages']
+        pkg = next(entry for entry in entries if entry['name'] == 'pkg')
+        shutil.copytree(standard.parent / pkg['path'], self.store / pkg['path'])
+        release = self.store / 'hello-0.2.0'
+        mf = json.loads((release / 'pkg.json').read_bytes())
+        entry = {key: mf[key] for key in ('name', 'version', 'description',
+                                        'commands')}
+        entry['path'] = release.name
+        catalog = self.store / 'catalog.json'
+        catalog.write_text(json.dumps({'schema_version': 1,
+                                       'packages': [entry, pkg]}))
+        result = self.run_pkg('remove', 'hello', '0.2.0', status=1,
+                              catalog=catalog)
+        self.assertIn('belongs to the current catalog', result.stderr)
+        self.assertEqual((release / 'lib/hello.so').read_bytes(),
+                         (PACKAGE / 'lib/hello.so').read_bytes())
+
+    def check_refusal_without_detach(self, mode, expected):
+        release = self.store / 'hello-0.2.0'
+
+        def inventory():
+            return {p: (p.stat().st_ino, p.stat().st_mode, p.stat().st_ctime_ns,
+                        p.read_bytes() if p.is_file() else None)
+                    for p in (release, *release.rglob('*'))}
+
+        before = inventory()
+        result = subprocess.run([BUILD / 'pkg-tests/selection', mode],
+                                env=self.env, capture_output=True, text=True,
+                                timeout=10)
+        self.assertEqual(inventory(), before)
+        self.assertFalse(list(self.store.glob('.removed-*')))
+        self.check_selection(None)
+        self.assertEqual((result.returncode, result.stdout), (0, ''), result)
+        self.assertNotIn('unexpected detach attempt', result.stderr)
+        self.assertNotIn('identity not checked', result.stderr)
+        self.assertIn(expected, result.stderr)
+
+    def test_remove_exact_refuses_changed_directory_metadata(self):
+        self.run_pkg('install', str(PACKAGE))
+        self.run_pkg('remove', 'hello')
+        self.env['AISHELL_CATALOG'] = os.environ['AISHELL_TEST_CATALOG']
+        (self.store / 'hello-0.2.0/docs').chmod(0o750)
+        self.check_refusal_without_detach('remove-dir-metadata',
+                                         'missing, changed or not owned')
+
+    def test_remove_exact_refuses_changed_root_xattr(self):
+        self.run_pkg('install', str(PACKAGE))
+        self.run_pkg('remove', 'hello')
+        self.env['AISHELL_CATALOG'] = os.environ['AISHELL_TEST_CATALOG']
+        release = self.store / 'hello-0.2.0'
+        os.setxattr(release, 'user.note', b'keep this metadata')
+        self.check_refusal_without_detach('remove-root-metadata',
+                                         'missing, changed or not owned')
+        self.assertEqual(os.getxattr(release, 'user.note'),
+                         b'keep this metadata')
+
+    def test_remove_exact_checks_catalog_entry_identity(self):
+        self.run_pkg('install', str(PACKAGE))
+        self.run_pkg('remove', 'hello')
+        standard = Path(os.environ['AISHELL_TEST_CATALOG'])
+        pkg = next(p for p in json.loads(standard.read_bytes())['packages']
+                   if p['name'] == 'pkg')
+        shutil.copytree(standard.parent / pkg['path'], self.home / pkg['path'])
+        entry = {'name': 'sample', 'version': '1.0.0', 'description': 'Sample',
+                 'path': 'sample-1.0.0', 'commands': ['sample']}
+        (self.home / entry['path']).mkdir(mode=0o700)
+        self.env['AISHELL_CATALOG'] = str(test_empty_host.EmptyHost.catalog(
+            self, [pkg, entry]))
+        self.env['AISHELL_TEST_RELEASE'] = str(self.store / 'hello-0.2.0')
+        for mode in ('remove-catalog-identity', 'remove-catalog-stat-fault'):
+            with self.subTest(mode=mode):
+                self.check_refusal_without_detach(mode, 'current catalog')
+
+    def test_remove_exact_rejects_release_mapped_in_same_shell(self):
+        result = subprocess.run(
+            [BUILD / 'aishell', '--no-mcp', '--catalog',
+             os.environ['AISHELL_TEST_CATALOG'], '--load', 'pkg'],
+            input=f'pkg install {PACKAGE}\npkg remove hello\n'
+                  'pkg remove hello 0.2.0\n:quit\n', env=self.env,
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('release mapped in this shell', result.stderr)
+        self.check_selection(None)
+        self.assertTrue((self.store / 'hello-0.2.0/pkg.json').is_file())
+
+    def test_remove_exact_reports_cleanup_failure_after_detach(self):
+        self.run_pkg('install', str(PACKAGE))
+        self.run_pkg('remove', 'hello')
+        self.env['AISHELL_CATALOG'] = os.environ['AISHELL_TEST_CATALOG']
+        self.run_driver('remove-cleanup', error_contains='release detached; '
+                        'cleanup failed in .removed-')
+        self.assertFalse((self.store / 'hello-0.2.0').exists())
+        residues = list(self.store.glob('.removed-*'))
+        self.assertEqual(len(residues), 1)
+        self.assertTrue((residues[0] / 'docs/hello.md').is_file())
+        self.assertNotIn('hello', self.run_pkg('list').stdout)
+        self.check_selection(None)
+
+    def test_remove_exact_stops_before_unlink_on_changed_cleanup_identity(self):
+        self.run_pkg('install', str(PACKAGE))
+        self.run_pkg('remove', 'hello')
+        self.env['AISHELL_CATALOG'] = os.environ['AISHELL_TEST_CATALOG']
+        release = self.store / 'hello-0.2.0'
+
+        def inventory(root):
+            return {p.relative_to(root): (p.stat().st_ino, p.stat().st_mode,
+                    p.read_bytes() if p.is_file() else None)
+                    for p in (root, *root.rglob('*'))}
+
+        before = inventory(release)
+        result = self.run_driver('remove-cleanup-identity', error_contains=
+                                 'release detached; cleanup failed in .removed-')
+        self.assertNotIn('unexpected cleanup write attempt', result.stderr)
+        self.assertFalse(release.exists())
+        residues = list(self.store.glob('.removed-*'))
+        self.assertEqual(len(residues), 1)
+        self.assertEqual(inventory(residues[0]), before)
+        self.check_selection(None)
 
     def test_activate_requested_release_without_loading_pkg(self):
         self.install_pair()

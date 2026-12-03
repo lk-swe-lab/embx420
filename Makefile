@@ -351,8 +351,8 @@ PKG_SELECTION_TEST_HEADERS = $(HOST_HEADERS) $(PKG_NATIVE_TEST_HEADERS) \
 build/pkg-tests/selection: $(PKG_SELECTION_TEST_SOURCES) $(PKG_SELECTION_TEST_HEADERS) Makefile | build
 	mkdir -p build/pkg-tests
 	$(CC) $(CPPFLAGS) $(ARGTABLE3_CPPFLAGS) $(CFLAGS) $(HOST_FLAGS) $(LDFLAGS) \
-	    -Isrc -o $@ $(filter %.c,$^) -Wl,--wrap=renameat,--wrap=close,--wrap=dlopen \
-	    -ldl $(ARGTABLE3_LDLIBS) $(LDLIBS)
+	    -Isrc -o $@ $(filter %.c,$^) -Wl,--wrap=renameat,--wrap=close,--wrap=dlopen,--wrap=unlinkat \
+	    -Wl,--wrap=fstatat,--wrap=renameat2 -ldl $(MCP_LDLIBS) $(ARGTABLE3_LDLIBS) $(LDLIBS)
 
 PKG_NATIVE_TEST_SOURCES = tests/pkg_native_driver.c src/pkg_native.c \
                           src/pkg_inventory.c \
@@ -362,7 +362,7 @@ PKG_NATIVE_TEST_HEADERS = src/pkg_native.h src/pkg_record.h \
 
 build/pkg-tests/native: $(PKG_NATIVE_TEST_SOURCES) $(PKG_NATIVE_TEST_HEADERS) Makefile | build
 	mkdir -p build/pkg-tests
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ $(PKG_NATIVE_TEST_SOURCES) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ $(PKG_NATIVE_TEST_SOURCES) $(MCP_LDLIBS) $(LDLIBS)
 
 test-package-shell: build/main build/test_package_shell_module package-hello package-hello-legacy build/aishell catalog
 	python3 tests/test_package_shell.py ./build/main

@@ -74,13 +74,14 @@ def main():
         if name == 'traverse':
             inputs = [source, ROOT / 'src/traverse.c']
         thread_flags = ['-pthread'] if name == 'echo' else []
+        extra_libs = ['-lcrypto'] if name == 'pkg' else []
         command = [*cc, *cpp, *include, *flags, *thread_flags, '-fPIC', '-fvisibility=hidden',
                    '-ffunction-sections', '-fdata-sections', '-shared',
                    '-Wl,-z,defs,--exclude-libs,ALL,--gc-sections', *linker,
                    '-DMODULE_HEADER="' + source.with_suffix('.h').name + '"',
                    '-DMODULE_SPEC=' + spec, *defines, '-Isrc',
                    str(ROOT / 'src/module_entry.c'), *map(str, inputs),
-                   *libs, '-o', str(args.output / (name + '.so'))]
+                   *libs, *extra_libs, '-o', str(args.output / (name + '.so'))]
         print(' '.join(command), flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
 

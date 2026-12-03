@@ -607,7 +607,28 @@ static aishell_host_v1 api = {sizeof(aishell_host_v1),
                                     api_explicit,
                                     NULL,
                                     NULL,
+                                    NULL,
                                     NULL};
+
+/* Purpose: Register the local exact removal provider.
+ * Args: provider is a process-lifetime callback. Rets: void.
+ */
+void module_runtime_set_pkg_remove(int (*provider)(const char *, const char *))
+{
+    api.pkg_remove = provider;
+}
+
+/* Purpose: Check whether this process still has a release's routes mapped.
+ * Args: package/version are borrowed identity tokens. Rets: boolean.
+ */
+int module_runtime_package_mapped(const char *package, const char *version)
+{
+    for (size_t i = 0; i < slot_count; ++i)
+        if (slots[i].package && !strcmp(slots[i].package, package) &&
+            !strcmp(slots[i].version, version))
+            return 1;
+    return 0;
+}
 
 /* Purpose: Register the optional explicit-host selection provider.
  * Args: provider is a process-lifetime callback.

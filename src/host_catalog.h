@@ -8,6 +8,7 @@
  */
 int host_catalog_init(const char *file);
 int host_catalog_ready(void);
+int host_catalog_protects(int release);
 int host_catalog_list(int loaded, int json);
 int host_catalog_load(const char *name);
 /* Return -1 for a non-control, else its status; quit retains previous. */

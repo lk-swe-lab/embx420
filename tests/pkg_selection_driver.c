@@ -10,6 +10,8 @@
 #include <string.h>         /* strcmp. */
 #include <errno.h>          /* errno, EIO. */
 #include <stdlib.h>         /* getenv. */
+#include <sys/stat.h>       /* fstatat and struct stat. */
+#include <unistd.h>         /* unlinkat. */
 
 #include "host_pkg_selection.h" /* Exact activation request and result. */
 
@@ -19,6 +21,59 @@ static int selection_renamed;
 static int observe_opens;
 static int module_opens;
 static int check_temp_namespace;
+static int fail_remove_payload;
+static int guard_detach;
+static int observe_cleanup_identity;
+static int cleanup_detached;
+static int cleanup_observed;
+static int catalog_probe;
+static int catalog_observed;
+
+int __real_fstatat(int, const char *, struct stat *, int);
+int __real_renameat2(int, const char *, int, const char *, unsigned int);
+
+/* Purpose: Supply only synthetic catalog identities or an observation error.
+ * Args: Same as fstatat. Rets: Real result or test result.
+ */
+int __wrap_fstatat(int fd, const char *leaf, struct stat *st, int flags)
+{
+    if (catalog_probe && !strcmp(leaf, "sample-1.0.0")) {
+        if (flags == 0)
+            return __real_fstatat(fd, leaf, st, flags);
+        catalog_observed = 1;
+        if (catalog_probe == 1) {
+            const char *path = getenv("AISHELL_TEST_RELEASE");
+            return path ? stat(path, st) : -1;
+        }
+        errno = EIO;
+        return -1;
+    }
+    int result = __real_fstatat(fd, leaf, st, flags);
+    if (observe_cleanup_identity && cleanup_detached && !result &&
+        S_ISREG(st->st_mode)) {
+        cleanup_observed = 1;
+        st->st_ino ^= 1;
+    }
+    return result;
+}
+
+/* Purpose: Never detach a release in a refusal-only regression fixture.
+ * Args: Same as renameat2. Rets: Real result or injected EIO.
+ */
+int __wrap_renameat2(int from, const char *source, int to,
+                     const char *target, unsigned int flags)
+{
+    if (guard_detach) {
+        fputs("unexpected detach attempt\n", stderr);
+        errno = EIO;
+        return -1;
+    }
+    int result = __real_renameat2(from, source, to, target, flags);
+    if (observe_cleanup_identity && !result &&
+        !strncmp(target, ".removed-", 9))
+        cleanup_detached = 1;
+    return result;
+}
 
 void *__real_dlopen(const char *, int);
 
@@ -37,6 +92,25 @@ void *__wrap_dlopen(const char *path, int flags)
 
 int __real_renameat(int, const char *, int, const char *);
 int __real_close(int);
+int __real_unlinkat(int, const char *, int);
+
+/* Purpose: Fail cleanup on an owned file after removal detaches the release.
+ * Args: Same as unlinkat. Rets: Real result or injected EIO.
+ */
+int __wrap_unlinkat(int fd, const char *leaf, int flags)
+{
+    if (observe_cleanup_identity) {
+        fputs("unexpected cleanup write attempt\n", stderr);
+        errno = EIO;
+        return -1;
+    }
+    if (fail_remove_payload && flags == 0 && !strcmp(leaf, "hello.md")) {
+        fail_remove_payload = 0;
+        errno = EIO;
+        return -1;
+    }
+    return __real_unlinkat(fd, leaf, flags);
+}
 
 /* Purpose: Fail only the selection commit in the publication fault case.
  * Args: Same as renameat. Rets: Rename result or injected EIO.
@@ -110,6 +184,36 @@ static int exercise(const char *mode)
 {
     pkg_selection_request old = {"hello", "0.2.0"};
     pkg_selection_request newer = {"hello", "0.3.0"};
+    if (!strcmp(mode, "remove-dir-metadata") ||
+        !strcmp(mode, "remove-root-metadata") ||
+        !strcmp(mode, "remove-catalog-identity") ||
+        !strcmp(mode, "remove-catalog-stat-fault")) {
+        if (host_catalog_init(getenv("AISHELL_CATALOG")) ||
+            host_catalog_load("pkg"))
+            return 1;
+        const cmd_spec_t *pkg = find_command("pkg");
+        char *args[] = {"pkg", "remove", "hello", "0.2.0", NULL};
+        guard_detach = 1;
+        catalog_probe = !strcmp(mode, "remove-catalog-identity") ? 1 :
+                        !strcmp(mode, "remove-catalog-stat-fault") ? 2 : 0;
+        if (!pkg || pkg->run(4, args) != 1)
+            return 1;
+        if (catalog_probe && !catalog_observed)
+            fputs("catalog directory identity not checked\n", stderr);
+        return 0;
+    }
+    if (!strcmp(mode, "remove-cleanup") ||
+        !strcmp(mode, "remove-cleanup-identity")) {
+        if (host_catalog_init(getenv("AISHELL_CATALOG")) ||
+            host_catalog_load("pkg"))
+            return 1;
+        const cmd_spec_t *pkg = find_command("pkg");
+        char *args[] = {"pkg", "remove", "hello", "0.2.0", NULL};
+        observe_cleanup_identity = !strcmp(mode, "remove-cleanup-identity");
+        fail_remove_payload = !observe_cleanup_identity;
+        return !pkg || pkg->run(4, args) != 1 || fail_remove_payload ||
+               (observe_cleanup_identity && !cleanup_observed);
+    }
     if (!strcmp(mode, "install-prepared")) {
         if (host_catalog_init(getenv("AISHELL_CATALOG")) ||
             host_catalog_load("pkg"))

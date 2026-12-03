@@ -51,7 +51,7 @@ class NativeTransactions(unittest.TestCase):
             objects.append(str(output))
         subprocess.run(['cc', '-shared', *flags, *objects,
             '-Wl,-z,defs,--exclude-libs,ALL,' + ','.join('--wrap=' + w for w in wraps),
-            '-Lbuild/module-deps/argtable3/lib', '-largtable3', '-lm',
+            '-Lbuild/module-deps/argtable3/lib', '-largtable3', '-lm', '-lcrypto',
             '-o', str(cls.release / 'modules/pkg.so')], cwd=ROOT, check=True)
 
     def setUp(self):

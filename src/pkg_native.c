@@ -3,10 +3,225 @@
 #include "pkg_inventory.h" /* pkg_native_record, pkg_native_version_valid. */
 #include <errno.h>         /* errno, ENOENT. */
 #include <fcntl.h>         /* AT_*, RENAME_NOREPLACE. */
+#include <inttypes.h>      /* uint64_t. */
+#include <linux/openat2.h> /* struct open_how, RESOLVE_*. */
+#include <openssl/evp.h>  /* EVP SHA-256 digest API. */
 #include <stdio.h>         /* snprintf, renameat2. */
-#include <string.h>        /* strcmp, strcpy. */
+#include <stdlib.h>        /* malloc, free, qsort. */
+#include <string.h>        /* strcmp, strcpy, strlen, memchr, memcmp. */
 #include <sys/stat.h>      /* mkdirat, fchmodat, fstatat, struct stat. */
-#include <unistd.h>        /* close, getpid, unlinkat. */
+#include <sys/syscall.h>   /* SYS_openat2. */
+#include <sys/xattr.h>     /* flistxattr, fgetxattr, fsetxattr, XATTR_CREATE. */
+#include <unistd.h>        /* close, getpid, unlinkat, geteuid, syscall. */
+
+#define OWNED_STAMP "user.aishell.owned-v3"
+#define OWNED_DIGEST_BYTES 32
+enum { ROOT_XATTR_LIST = 16384, ROOT_XATTR_COUNT = 256,
+       ROOT_XATTR_VALUE = 65536 };
+
+typedef struct owned_dir {
+    struct owned_dir *next;
+    struct stat st;
+    char path[];
+} owned_dir;
+
+/* Purpose: Pin a path without following links or crossing mounts.
+ * Args: fd borrows the tree root; path is relative; flags select the type.
+ * Rets: Owned O_PATH descriptor, or -1 on failure.
+ */
+static int owned_open(int fd, const char *path, unsigned int flags)
+{
+    const struct open_how how = {
+        .flags = O_PATH | O_CLOEXEC | flags,
+        .resolve = RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+    };
+    return (int)syscall(SYS_openat2, fd, path, &how, sizeof(how));
+}
+
+/* Purpose: Observe one path without following links or crossing mounts.
+ * Args: fd borrows the tree root; path is relative; st receives metadata.
+ * Rets: 0 on success, -1 when the observation is unsafe or unavailable.
+ */
+static int owned_stat(int fd, const char *path, struct stat *st)
+{
+    int entry = owned_open(fd, path, 0);
+    if (entry < 0)
+        return -1;
+    int result = fstat(entry, st);
+    return close(entry) || result ? -1 : 0;
+}
+
+/* Purpose: Add one observation to the local ownership digest.
+ * Args: hash and st are borrowed; root omits ctime changed by xattr/rename.
+ * Rets: 0 on success, -1 on digest failure.
+ */
+static int stamp_entry(EVP_MD_CTX *hash, const struct stat *st, int root)
+{
+    const uint64_t fields[] = {
+        (uint64_t)st->st_dev, (uint64_t)st->st_ino, (uint64_t)st->st_mode,
+        (uint64_t)st->st_uid, (uint64_t)st->st_gid, (uint64_t)st->st_nlink,
+        (uint64_t)st->st_size, (uint64_t)st->st_mtim.tv_sec,
+        (uint64_t)st->st_mtim.tv_nsec, root ? 0 : (uint64_t)st->st_ctim.tv_sec,
+        root ? 0 : (uint64_t)st->st_ctim.tv_nsec,
+    };
+    return EVP_DigestUpdate(hash, fields, sizeof(fields)) == 1 ? 0 : -1;
+}
+
+/* Purpose: Sort xattr names regardless of the kernel list order.
+ * Args: a and b point to entries in the borrowed array.
+ * Rets: strcmp ordering.
+ */
+static int compare_xattr(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Purpose: Hash bounded root xattr names and values, except the stamp.
+ * Args: fd borrows the pinned root; hash is the active SHA-256 context.
+ * Rets: 0 on success, -1 on observation, size or digest failure.
+ */
+static int stamp_root_xattrs(int fd, EVP_MD_CTX *hash)
+{
+    char list[ROOT_XATTR_LIST];
+    const char *names[ROOT_XATTR_COUNT];
+    ssize_t length = flistxattr(fd, list, sizeof(list));
+    if (length < 0 || (size_t)length > sizeof(list))
+        return -1;
+    size_t count = 0;
+    for (const char *p = list, *end = list + length; p < end;) {
+        const char *next = memchr(p, '\0', (size_t)(end - p));
+        if (next == NULL || next == p)
+            return -1;
+        if (strcmp(p, OWNED_STAMP)) {
+            if (count == ROOT_XATTR_COUNT)
+                return -1;
+            names[count++] = p;
+        }
+        p = next + 1;
+    }
+    const uint64_t items = count;
+    if (EVP_DigestUpdate(hash, &items, sizeof(items)) != 1)
+        return -1;
+    if (!count)
+        return 0;
+    qsort(names, count, sizeof(names[0]), compare_xattr);
+    char *value = malloc(ROOT_XATTR_VALUE);
+    if (value == NULL)
+        return -1;
+    int result = 0;
+    for (size_t i = 0; i < count; ++i) {
+        ssize_t n = fgetxattr(fd, names[i], value, ROOT_XATTR_VALUE);
+        if (n < 0 || n > ROOT_XATTR_VALUE) {
+            result = -1;
+            break;
+        }
+        const uint64_t bytes = (uint64_t)n;
+        if (EVP_DigestUpdate(hash, names[i], strlen(names[i]) + 1) != 1 ||
+            EVP_DigestUpdate(hash, &bytes, sizeof(bytes)) != 1 ||
+            EVP_DigestUpdate(hash, value, (size_t)n) != 1) {
+            result = -1;
+            break;
+        }
+    }
+    free(value);
+    return result;
+}
+
+/* Purpose: Save a stamped directory once, with children before parents.
+ * Args: dirs owns the list; path and st are borrowed validated observations.
+ * Rets: 0 saved or already present unchanged, -1 on mismatch or allocation.
+ */
+static int remember_dir(owned_dir **dirs, const char *path,
+                        const struct stat *st)
+{
+    while (*dirs && strcmp((*dirs)->path, path) > 0)
+        dirs = &(*dirs)->next;
+    if (*dirs && !strcmp((*dirs)->path, path))
+        return pkg_same_file(st, &(*dirs)->st) ? 0 : -1;
+    owned_dir *entry = malloc(sizeof(*entry) + strlen(path) + 1);
+    if (entry == NULL)
+        return -1;
+    entry->st = *st;
+    strcpy(entry->path, path);
+    entry->next = *dirs;
+    *dirs = entry;
+    return 0;
+}
+
+/* Purpose: Bind a file and all its cleanup parents to the local stamp.
+ * Args: fd/hash/path are borrowed; expected checks the file if nonnull;
+ *       dirs optionally saves stamped parent identities for cleanup.
+ * Rets: 0 on success, -1 for unsafe, changed or unavailable observations.
+ * Notes: Paths and their count are bounded by the validated manifest.
+ */
+static int stamp_path(int fd, EVP_MD_CTX *hash, const char *path,
+                      const struct stat *expected, owned_dir **dirs)
+{
+    struct stat st;
+    if (owned_stat(fd, path, &st) || !S_ISREG(st.st_mode) ||
+        st.st_nlink != 1 || st.st_uid != geteuid() ||
+        (expected && !pkg_same_file(&st, expected)) ||
+        stamp_entry(hash, &st, 0))
+        return -1;
+    char parent[256];
+    strcpy(parent, path);
+    for (char *last = strrchr(parent, '/'); last; last = strrchr(parent, '/')) {
+        *last = '\0';
+        if (owned_stat(fd, parent, &st) || !S_ISDIR(st.st_mode) ||
+            st.st_uid != geteuid() || (st.st_mode & 0022) ||
+            stamp_entry(hash, &st, 0) ||
+            (dirs && remember_dir(dirs, parent, &st)))
+            return -1;
+    }
+    return 0;
+}
+
+/* Purpose: Record or check staged file and directory ownership observations.
+ * Args: fd and record are borrowed; write stamps the staged copy;
+ *       dirs optionally receives cleanup observations (even on failure).
+ * Rets: 0 accepted, -1 missing, changed or unavailable.
+ * Notes: One fixed-size xattr; manifest order defines the observation order.
+ */
+static int owned_stamp(int fd, const pkg_record *record, int write,
+                       owned_dir **dirs)
+{
+    EVP_MD_CTX *hash = EVP_MD_CTX_new();
+    if (hash == NULL)
+        return -1;
+    int result = -1;
+    struct stat st, after;
+    if (EVP_DigestInit_ex(hash, EVP_sha256(), NULL) != 1 || fstat(fd, &st) ||
+        !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022) ||
+        stamp_entry(hash, &st, 1) || stamp_root_xattrs(fd, hash) ||
+        stamp_path(fd, hash, "pkg.json", write ? NULL : &record->file_info[0],
+                   dirs))
+        goto done;
+    size_t i = 1;
+    for (const pj_value *p = pj_get(record->manifest, "files")->child; p;
+         p = p->next, ++i)
+        if (stamp_path(fd, hash, p->text, write ? NULL : &record->file_info[i],
+                       dirs))
+            goto done;
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length;
+    if (EVP_DigestFinal_ex(hash, digest, &length) != 1 ||
+        length != OWNED_DIGEST_BYTES)
+        goto done;
+    if (write) {
+        if (!fstat(fd, &after) && pkg_same_file(&st, &after))
+            result = fsetxattr(fd, OWNED_STAMP, digest, length, XATTR_CREATE);
+    } else {
+        unsigned char stamp[OWNED_DIGEST_BYTES];
+        ssize_t size = fgetxattr(fd, OWNED_STAMP, stamp, sizeof(stamp));
+        if (size == OWNED_DIGEST_BYTES && !memcmp(stamp, digest, length) &&
+            !fstat(fd, &after) && pkg_same_file(&st, &after))
+            result = 0;
+    }
+
+done:
+    EVP_MD_CTX_free(hash);
+    return result;
+}
 
 /* Purpose: Read one exact installed native release.
  * Args: root borrows a locked store; name and version borrow tokens;
@@ -119,6 +334,8 @@ pkg_native_install_status pkg_native_publish(const pkg_root *root, int source,
                            cli->context))
             goto done;
     }
+    if (cli != NULL && cli->mark_owned && owned_stamp(fd, record, 1, NULL))
+        goto done;
     if (renameat2(root->root, stage, root->root, final, RENAME_NOREPLACE))
         goto done;
 
@@ -141,6 +358,198 @@ done:
     if (fd >= 0 && close(fd) && status == PKG_NATIVE_INSTALLED)
         status = PKG_NATIVE_PUBLISHED_WITH_ERROR;
     return status;
+}
+
+/* Purpose: Verify that removal cannot disturb an active selection.
+ * Args: root borrows the store; name and version borrow exact tokens.
+ * Rets: 0 when absent or pointing to a different version, -1 otherwise.
+ */
+static int check_inactive(int root, const char *name, const char *version)
+{
+    pkg_fs_status status;
+    int fd = pkg_child_dir_checked(root, ".active", 0, 1, &status);
+    if (fd < 0)
+        return status == PKG_FS_ABSENT ? 0 : -1;
+    char *selected = NULL;
+    pkg_selection_read_status state = pkg_selection_read(fd, name, &selected);
+    int inactive = state == PKG_SELECTION_ABSENT ||
+                   (state == PKG_SELECTION_PRESENT &&
+                    strcmp(selected, version));
+    free(selected);
+    return close(fd) || !inactive ? -1 : 0;
+}
+
+/* Purpose: Match a named release directory to its pinned descriptor.
+ * Args: root and fd are borrowed; leaf identifies the named entry.
+ * Rets: 1 for the same directory, 0 if different or unavailable.
+ */
+static int same_directory(int root, const char *leaf, int fd)
+{
+    struct stat named, pinned;
+    return owned_stat(root, leaf, &named) == 0 &&
+           fstat(fd, &pinned) == 0 && S_ISDIR(named.st_mode) &&
+           named.st_dev == pinned.st_dev && named.st_ino == pinned.st_ino;
+}
+
+/* Purpose: Compare cleanup identities and stable directory metadata.
+ * Args: actual and expected are borrowed observations; directory selects type.
+ * Rets: 1 for a match, 0 otherwise.
+ * Notes: Our own child removals change directory times, size and link count.
+ */
+static int cleanup_match(const struct stat *actual, const struct stat *expected,
+                         int directory)
+{
+    if (actual->st_uid != expected->st_uid || actual->st_gid != expected->st_gid)
+        return 0;
+    if (!directory)
+        return S_ISREG(actual->st_mode) && pkg_same_file(actual, expected);
+    return S_ISDIR(actual->st_mode) && actual->st_dev == expected->st_dev &&
+           actual->st_ino == expected->st_ino &&
+           actual->st_mode == expected->st_mode;
+}
+
+/* Purpose: Remove one checked name from its pinned parent.
+ * Args: parent is borrowed; leaf is one component; expected is stamped state.
+ * Rets: 0 removed, -1 on observation, identity, unlink or close failure.
+ * Notes: Linux cannot compare and unlink a name atomically. The private store
+ *        and its lock exclude untrusted writers and serialize package changes.
+ */
+static int owned_unlink_at(int parent, const char *leaf,
+                           const struct stat *expected, int directory)
+{
+    int entry = owned_open(parent, leaf, directory ? O_DIRECTORY : 0);
+    if (entry < 0)
+        return -1;
+    struct stat pinned, named;
+    int failed = fstat(entry, &pinned) ||
+                 !cleanup_match(&pinned, expected, directory) ||
+                 fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW) ||
+                 !cleanup_match(&named, &pinned, directory) ||
+                 unlinkat(parent, leaf, directory ? AT_REMOVEDIR : 0);
+    return close(entry) || failed ? -1 : 0;
+}
+
+/* Purpose: Resolve and match the cleanup parent, then remove one entry.
+ * Args: root and dirs are borrowed; path is validated; expected describes leaf.
+ * Rets: 0 removed, -1 on any failure, including missing entries.
+ */
+static int owned_unlink(int root, const owned_dir *dirs, const char *path,
+                        const struct stat *expected, int directory)
+{
+    char parent_path[256];
+    strcpy(parent_path, path);
+    char *slash = strrchr(parent_path, '/');
+    if (!slash)
+        return owned_unlink_at(root, path, expected, directory);
+    *slash = '\0';
+    for (; dirs && strcmp(dirs->path, parent_path); dirs = dirs->next) {}
+    if (!dirs)
+        return -1;
+    int parent = owned_open(root, parent_path, O_DIRECTORY);
+    if (parent < 0)
+        return -1;
+    struct stat pinned;
+    int failed = fstat(parent, &pinned) ||
+                 !cleanup_match(&pinned, &dirs->st, 1) ||
+                 owned_unlink_at(parent, slash + 1, expected, directory);
+    return close(parent) || failed ? -1 : 0;
+}
+
+/* Purpose: Clean only proven entries of a detached native release.
+ * Args: fd is the pinned release; record and dirs hold verified observations.
+ * Rets: 0 cleaned, -1 at the first failure, without retrying or republishing.
+ */
+static int owned_cleanup(int fd, const pkg_record *record, const owned_dir *dirs)
+{
+    size_t i = 1;
+    for (const pj_value *p = pj_get(record->manifest, "files")->child; p;
+         p = p->next, ++i)
+        if (owned_unlink(fd, dirs, p->text, &record->file_info[i], 0))
+            return -1;
+    for (const owned_dir *d = dirs; d; d = d->next)
+        if (owned_unlink(fd, dirs, d->path, &d->st, 1))
+            return -1;
+    return owned_unlink_at(fd, "pkg.json", &record->file_info[0], 0);
+}
+
+/* Purpose: Remove only a proven owned, inactive native release.
+ * Args: name/version identify the release; protect checks catalog sharing;
+ *       errors borrows a diagnostic stream.
+ * Rets: 0 complete removal; -1 rejected or incomplete cleanup.
+ * Notes: The store lock covers validation, detach and owned-file cleanup.
+ */
+int pkg_native_remove(const char *name, const char *version,
+                      int (*protect)(int), FILE *errors)
+{
+    pkg_root root;
+    if (!pkg_name_valid(name) || !pkg_native_version_valid(version) ||
+        pkg_root_open_existing(&root)) {
+        fputs("pkg: release or locked store unavailable\n", errors);
+        return -1;
+    }
+    const char *diagnostic = "release missing, changed or not owned";
+    char leaf[90], retired[80];
+    snprintf(leaf, sizeof(leaf), "%s-%s", name, version);
+    int fd = -1, detached = 0;
+    pkg_record record = {0};
+    owned_dir *dirs = NULL;
+    if (check_inactive(root.root, name, version)) {
+        diagnostic = "release is active or the selection is unsafe";
+        goto done;
+    }
+    fd = pkg_child_dir(root.root, leaf, 0, 1);
+    if (fd < 0)
+        goto done;
+    if (protect(fd)) {
+        diagnostic = "release belongs to the current catalog or its identity "
+                     "is unclear";
+        goto done;
+    }
+    if (!same_directory(root.root, leaf, fd) ||
+        pkg_native_record(fd, &record, 1, NULL) != PKG_RECORD_OK ||
+        strcmp(record.name, name) || strcmp(record.version, version) ||
+        owned_stamp(fd, &record, 0, NULL) ||
+        !same_directory(root.root, leaf, fd))
+        goto done;
+
+    /* After detach, a cleanup failure cannot expose a partial installation. */
+    snprintf(retired, sizeof(retired), ".removed-%ld", (long)getpid());
+    diagnostic = "cannot detach release; nothing removed";
+    if (renameat2(root.root, leaf, root.root, retired, RENAME_NOREPLACE))
+        goto done;
+    detached = 1;
+    struct stat pinned, named;
+    if (fstat(fd, &pinned) == 0 && same_directory(root.root, retired, fd) &&
+        owned_stamp(fd, &record, 0, &dirs) == 0 &&
+        owned_cleanup(fd, &record, dirs) == 0 &&
+        same_directory(root.root, retired, fd) &&
+        fstatat(root.root, retired, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        cleanup_match(&named, &pinned, 1) &&
+        unlinkat(root.root, retired, AT_REMOVEDIR) == 0) {
+        detached = 2;
+        diagnostic = NULL;
+    }
+
+done:
+    while (dirs) {
+        owned_dir *next = dirs->next;
+        free(dirs);
+        dirs = next;
+    }
+    record_free(&record);
+    int failed = fd >= 0 && close(fd);
+    if (pkg_root_close(&root) || failed) {
+        if (diagnostic == NULL)
+            diagnostic = "release removed; close failed";
+    }
+    if (diagnostic == NULL)
+        return 0;
+    if (detached == 1)
+        fprintf(errors, "pkg: release detached; cleanup failed in %s\n",
+                retired);
+    else
+        fprintf(errors, "pkg: %s\n", diagnostic);
+    return -1;
 }
 
 /* Purpose: Install a validated record without selecting or loading.

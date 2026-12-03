@@ -9,7 +9,8 @@ pkg list
 pkg info NAME
 pkg install [--] DIRECTORY
 pkg use NAME VERSION
-pkg remove [--] NAME
+pkg remove NAME VERSION
+pkg remove [--] NAME  (deactivate only)
 ```
 
 ## Example and lifecycle
@@ -51,7 +52,35 @@ actual captured output, use the [catalog demo](../../demo/README.md).
   `pkg use NAME VERSION` selects an installed retained version for rollback.
 - If another version was already published in this process, selection persists
   but the old callbacks stay until restart; a diagnostic says restart required.
-  Removal always hides commands. There is no hot unload or purge command.
+  Unversioned removal hides commands but keeps every installed version.
+
+## Uninstall one version
+
+Use `pkg remove NAME VERSION` in a fresh AiShell process to delete one inactive
+version. If that version is active, use `pkg remove NAME` first to deactivate it,
+or select the version you want to keep. Exact removal does not change selections.
+
+Exact removal checks the installed manifest and the local ownership stamp made
+by CLI install. It stops before deleting anything if a listed file is missing,
+modified, replaced or linked, if it finds an unlisted entry, or if ownership or
+selection is unclear. Versions without the current stamp are not eligible.
+CLI install needs Linux user extended attributes and `openat2` (Linux 5.6+).
+The v3 stamp covers files, directories, and the release root's readable
+extended attributes (except the stamp itself). It checks current root metadata,
+not its change history: stamping and renaming change the root ctime. Even a
+same-byte rewrite of a payload file can make a version ineligible. Older stamps
+do not authorize exact removal.
+
+Cleanup checks identities through pinned directories without crossing mounts
+or following symlinks. Linux cannot compare an inode and unlink its name in one
+atomic operation. The store lock serializes cooperating package operations; it
+does not protect against other writers running as the same user or as root.
+Keep the store free of mounts and do not edit it outside package management.
+
+Other installed versions, source bundles and the current catalog stay unchanged.
+Do not point other catalogs into the managed store. If I/O fails after the release
+leaves the installed inventory, the command reports any hidden cleanup directory.
+It does not report success or retry deletion of that directory automatically.
 - Builders do not increment versions. Existing generated outputs are immutable:
   identical bytes are a no-op; changed bytes require a new version/output root.
 
@@ -74,7 +103,8 @@ native code safe. Never modify mapped versions while sessions run.
 
 A post-commit close failure returns 1 with `selection committed; close failed;
 inspect pkg info before retry`, never a success line. Removal still hides
-deactivated commands. If only payload publication committed, failure instead
+commands on unversioned deactivation. If only payload publication committed,
+failure instead
 reports `release retained; selection failed`. Inspect list/info before retrying.
 Atomic visibility is not a crash-durable journal or repair facility.
 Pkg statuses: 0 success, 1 state/validation/I/O failure, 2 syntax. Unknown shell

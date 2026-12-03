@@ -54,6 +54,7 @@ typedef struct {
     int (*select)(const pkg_record *record, void *context);
     void *context;
     unsigned long *sequence;
+    int mark_owned;
 } pkg_native_cli_hooks;
 
 /* Internal publication step. Borrow the locked root, source and record.
@@ -66,4 +67,8 @@ pkg_native_install_status pkg_native_publish(const pkg_root *root, int source,
                                              const pkg_record *record,
                                              const pkg_native_cli_hooks *cli,
                                              pkg_native_release *release);
+
+/* Remove one exact inactive CLI release. protect tests catalog sharing. */
+int pkg_native_remove(const char *name, const char *version,
+                      int (*protect)(int), FILE *errors);
 #endif
