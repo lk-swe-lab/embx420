@@ -12,6 +12,35 @@
 #include <sys/stat.h> /* utimensat, futimens. */
 #include <unistd.h>   /* close. */
 
+#ifdef MODULE_FS_TOOL
+#include "fs_tool_abi.h" /* Bounded typed package capability. */
+
+/* Purpose: Create one new child without replacing any existing entry.
+ * Args: workspace/path select a validated child; other inputs are unused.
+ * Rets: 0 success, -1 failure; out records an irreversible creation.
+ */
+static int touch_fs_write(int workspace, const char *path,
+                          const char *destination, int source,
+                          aishell_fs_result *out)
+{
+    (void)destination;
+    (void)source;
+    int fd = openat(workspace, path, O_WRONLY | O_CREAT | O_EXCL |
+                                    O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd < 0)
+        return -1;
+    out->committed = 1;
+    return close(fd);
+}
+
+const aishell_fs_tool_v1 cmd_touch_fs_tool = {
+    sizeof(aishell_fs_tool_v1), AISHELL_FS_TOOL_V1, &cmd_touch_spec,
+    "Create an absent empty workspace file; refuse existing timestamp updates.",
+    AISHELL_FS_CREATE, NULL, touch_fs_write
+};
+
+#endif
+
 enum { HELP, JSON, PATHS, END, ARG_COUNT };
 
 /* Purpose: Define invocation-owned parsing and help entries.
@@ -233,6 +262,26 @@ static void touch_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Describe the required, repeatable file operand.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int touch_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table, 1) == 0) {
+        struct arg_file *paths = table[PATHS];
+        paths->hdr.mincount = 1;
+        paths->hdr.maxcount = INT_MAX;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_touch_spec = {
     "touch",
     "Create empty files or update timestamps without changing contents.",
@@ -240,4 +289,4 @@ cmd_spec_t cmd_touch_spec = {
     "existing contents remain unchanged.",
     touch_run,
     touch_usage,
-    NULL};
+    touch_metadata};

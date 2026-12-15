@@ -1,0 +1,16 @@
+-- Main AiShell compatibility grammar, derived from the BNFC sidequest.
+-- A word is one or more ordinary, quoted, or escaped byte sequences.
+-- Decode the word after the generated lexer has fixed its boundaries.
+-- The main lexer template supplies the byte-level regex for Word.
+token Word (letter+) ;
+
+separator Word "" ;
+Cmd. Command ::= Word [Word] ;
+CmdIn. Command ::= Word [Word] "<" Word ;
+CmdOut. Command ::= Word [Word] ">" Word ;
+Single. Pipeline ::= Command ;
+Pipe. Pipeline ::= Command "|" Pipeline ;
+Blank. Input ::= ;
+LastFG. Input ::= Pipeline ;
+LastBG. Input ::= Word [Word] "&" ;
+entrypoints Input ;

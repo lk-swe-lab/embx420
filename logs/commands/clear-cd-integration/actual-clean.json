@@ -1,9 +1,0 @@
-{
-  "command": [
-    "make",
-    "clean"
-  ],
-  "cwd": "/home/name/Documents/420-EMBDX/A",
-  "environment": {},
-  "status": 0
-}

@@ -1,5 +1,6 @@
-#define _XOPEN_SOURCE 700
+#define _GNU_SOURCE
 #include "cmd_cp.h"    /* cmd_spec_t. */
+#include "linux_portability.h" /* Verified Linux O_TMPFILE definition. */
 #include "cmd_lines.h" /* lines_write, lines_quote, lines_utf8. */
 #include <argtable3.h> /* Invocation-local arguments and help. */
 #include <stdlib.h>    /* malloc, free. */
@@ -13,6 +14,56 @@
 #include <sys/mman.h>  /* mmap, munmap, msync. */
 #include <sys/stat.h>  /* stat, fstat, S_ISREG. */
 #include <unistd.h>    /* close, ftruncate. */
+
+#ifdef MODULE_FS_TOOL
+#include "fs_tool_io.h" /* Bounded typed package capability. */
+
+/* Publish a complete private inode with an exclusive link. No path rollback. */
+static int cp_fs_write(int workspace, const char *path,
+                       const char *destination, int source,
+                       aishell_fs_result *out)
+{
+    (void)path;
+    struct stat info;
+    if (fs_tool_read(source, out) || fstat(source, &info))
+        return -1;
+    int fd = openat(workspace, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    int result = -1;
+    size_t sent = 0;
+    unsigned int retries = 0;
+    while (sent < out->length) {
+        ssize_t written = write(fd, out->data + sent, out->length - sent);
+        if (written < 0 && errno == EINTR && ++retries <= 8)
+            continue;
+        if (written <= 0)
+            goto done;
+        sent += (size_t)written;
+    }
+    if (fchmod(fd, info.st_mode & 0777) || fsync(fd))
+        goto done;
+    if (linkat(fd, "", workspace, destination, AT_EMPTY_PATH))
+        goto done;
+    out->committed = 1;
+    result = 0;
+done:;
+    int error = errno;
+    if (close(fd)) {
+        result = -1;
+        error = errno;
+    }
+    errno = error;
+    return result;
+}
+
+const aishell_fs_tool_v1 cmd_cp_fs_tool = {
+    sizeof(aishell_fs_tool_v1), AISHELL_FS_TOOL_V1, &cmd_cp_spec,
+    "Copy a bounded regular file to a new workspace child; never replace.",
+    AISHELL_FS_COPY, NULL, cp_fs_write
+};
+
+#endif
 
 /* Purpose: Release a valid owned mapping, retrying cleanup once on failure.
  * Args: address/count identify an owned live mapping.
@@ -546,9 +597,28 @@ static void cp_usage(FILE *out)
         help_print(out, table);
     arg_freetable(table, ARG_COUNT);
 }
+/* Purpose: Export options and both required operands.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int cp_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table) == 0) {
+        ((struct arg_file *)table[SOURCE])->hdr.mincount = 1;
+        ((struct arg_file *)table[DEST])->hdr.mincount = 1;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_cp_spec = {"cp",
                           "Copy files and directories.",
                           "Copy regular files with mmap; -r copies trees.",
                           cp_run,
                           cp_usage,
-                          NULL};
+                          cp_metadata};

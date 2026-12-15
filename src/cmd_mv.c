@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "cmd_mv.h"    /* cmd_spec_t. */
 #include "cmd_lines.h" /* lines_write, lines_quote, lines_utf8. */
 #include <argtable3.h> /* Local argument tables, parser and help. */
@@ -10,6 +10,52 @@
 #include <string.h>    /* strlen, memcpy, strcmp, strrchr, strerror. */
 #include <sys/stat.h>  /* stat, lstat, S_ISDIR. */
 #include <unistd.h>    /* STDOUT_FILENO, exported getopt state. */
+
+#ifdef MODULE_FS_TOOL
+#include "fs_tool_abi.h" /* Bounded typed package capability. */
+#include <sys/syscall.h>
+#include <linux/fs.h>
+
+/* Operate on root child names only. renameat2 does not follow either leaf.
+ * This is entry-based rename, not compare-and-rename against an inode.
+ * Concurrent same-UID namespace mutation is outside the provider contract.
+ */
+static int mv_fs_write(int workspace, const char *path,
+                       const char *destination, int source,
+                       aishell_fs_result *out)
+{
+    struct stat pin, named;
+    if (source < 0 || fstat(source, &pin) ||
+        fstatat(workspace, path, &named, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISREG(pin.st_mode) || pin.st_nlink != 1 ||
+        pin.st_dev != named.st_dev || pin.st_ino != named.st_ino) {
+        errno = ESTALE;
+        return -1;
+    }
+#ifdef SYS_renameat2
+    if (syscall(SYS_renameat2, workspace, path, workspace, destination,
+                RENAME_NOREPLACE))
+        return -1;
+    out->committed = 1;
+    if (fstatat(workspace, destination, &named, AT_SYMLINK_NOFOLLOW) ||
+        pin.st_dev != named.st_dev || pin.st_ino != named.st_ino) {
+        errno = ESTALE;
+        return -1;
+    }
+    return 0;
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+const aishell_fs_tool_v1 cmd_mv_fs_tool = {
+    sizeof(aishell_fs_tool_v1), AISHELL_FS_TOOL_V1, &cmd_mv_spec,
+    "Rename a regular workspace child to an absent child; no copy fallback.",
+    AISHELL_FS_MOVE, NULL, mv_fs_write
+};
+
+#endif
 
 /* Purpose: Resolve directory destinations and preflight a single rename.
  * Args: source/dest are borrowed paths; force permits replacement.
@@ -259,10 +305,29 @@ static void mv_usage(FILE *out)
         fputs("mv: cannot allocate help\n", out);
     arg_freetable(table, ARG_COUNT);
 }
+/* Purpose: Export options and both required operands.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int mv_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table) == 0) {
+        ((struct arg_file *)table[SOURCE])->hdr.mincount = 1;
+        ((struct arg_file *)table[DEST])->hdr.mincount = 1;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_mv_spec = {
     "mv",
     "Move files and directories.",
     "Rename one entry; -f permits replacement, --json reports the result.",
     mv_run,
     mv_usage,
-    NULL};
+    mv_metadata};

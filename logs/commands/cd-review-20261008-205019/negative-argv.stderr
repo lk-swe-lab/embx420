@@ -1,1 +1,0 @@
-module-borrowed-argv: tests/test_cd_module.c:213: invoke: Assertion `argv[i] == original[i]' failed.

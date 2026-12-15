@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "cmd_stat.h"  /* cmd_spec_t, FILE. */
 #include "cmd_lines.h" /* lines_write, lines_utf8, lines_quote. */
+#include "cmd_metadata.h" /* cmd_help_export. */
 #include <argtable3.h> /* Argument definitions, parsing, help, cleanup. */
 #include <errno.h>     /* errno, EILSEQ, EIO. */
 #include <inttypes.h>  /* intmax_t, PRIdMAX. */
@@ -10,6 +11,7 @@
 #include <sys/stat.h>  /* stat, lstat, struct stat, S_IS* macros. */
 
 enum { HELP, DEREFERENCE, JSON, FILE_ARG, END, ARG_COUNT };
+enum { FILE_COUNT = 1 };
 
 /* Purpose: Define options once for parsing and help.
  * Args: table receives owned argument definitions.
@@ -20,7 +22,7 @@ static int arguments_build(void **table)
     table[HELP] = arg_lit0("h", "help", "Show help and exit.");
     table[DEREFERENCE] = arg_lit0("L", "dereference", "Inspect link target.");
     table[JSON] = arg_lit0(NULL, "json", "Emit UTF-8 JSON metadata.");
-    table[FILE_ARG] = arg_filen(NULL, NULL, "FILE", 0, 1,
+    table[FILE_ARG] = arg_filen(NULL, NULL, "FILE", 0, FILE_COUNT,
                                 "File to inspect; '-' is a literal filename.");
     table[END] = arg_end(20);
     return arg_nullcheck(table);
@@ -63,6 +65,30 @@ static const char *file_type(const struct stat *info)
         return "block special file";
     return "unknown";
 }
+
+#ifdef MODULE_FS_TOOL
+#include "fs_tool_abi.h" /* Bounded typed package capability. */
+
+/* Purpose: Apply the typed workspace operation without process stdio.
+ * Args: resource is borrowed; lines is bounded; out starts empty.
+ * Rets: 0 success, -1 resource or I/O failure.
+ */
+static int stat_fs_run(int resource, size_t lines, aishell_fs_result *out)
+{
+    (void)lines;
+    if (fstat(resource, &out->info))
+        return -1;
+    out->type = file_type(&out->info);
+    return 0;
+}
+
+const aishell_fs_tool_v1 cmd_stat_fs_tool = {
+    sizeof(aishell_fs_tool_v1), AISHELL_FS_TOOL_V1, &cmd_stat_spec,
+    "Inspect bounded workspace metadata without following symbolic links.",
+    AISHELL_FS_STAT, stat_fs_run, NULL
+};
+
+#endif
 
 /* Purpose: Emit metadata as a human summary or UTF-8 JSON object.
  * Args: path names the object; info is its metadata; json selects JSON.
@@ -122,6 +148,9 @@ static int stat_run(int argc, char **argv)
         fputs("stat: invalid module arguments\n", stderr);
         return 2;
     }
+    int export_status = cmd_help_export(&cmd_stat_spec, argc, argv);
+    if (export_status >= 0)
+        return export_status;
     void *table[ARG_COUNT] = {0};
     char **copy = NULL;
     int status = 1;
@@ -147,7 +176,7 @@ static int stat_run(int argc, char **argv)
         }
     } else {
         struct arg_file *file = table[FILE_ARG];
-        if (file->count != 1) {
+        if (file->count != FILE_COUNT) {
             fputs("stat: exactly one FILE is required\n", stderr);
             status = 2;
             goto done;
@@ -183,10 +212,30 @@ static void stat_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Describe the required file for normal execution.
+ * Args: visit borrows the table; context is passed unchanged.
+ * Rets: 0 on success, -1 on failure.
+ * Notes: Only the parser's help path permits an absent file.
+ */
+static int stat_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table) == 0) {
+        ((struct arg_file *)table[FILE_ARG])->hdr.mincount = FILE_COUNT;
+        if (visit(table, context) == 0)
+            status = 0;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_stat_spec = {
     "stat",
     "Inspect file metadata.",
     "Inspect one file; inspect symlink targets with -L.",
     stat_run,
     stat_usage,
-    NULL};
+    stat_metadata};

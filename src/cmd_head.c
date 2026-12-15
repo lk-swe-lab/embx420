@@ -3,11 +3,40 @@
 #include <argtable3.h> /* Argument definitions, parsing, help, cleanup. */
 #include <errno.h>     /* errno, EINTR, EOVERFLOW, EILSEQ. */
 #include <fcntl.h>     /* open, O_RDONLY. */
+#include <limits.h>    /* INT_MAX. */
 #include <stdint.h>    /* uintmax_t, UINTMAX_MAX, SIZE_MAX. */
 #include <stdio.h>     /* fprintf, fputs, fflush, ferror. */
 #include <stdlib.h>    /* malloc, realloc, free. */
 #include <string.h>    /* memcpy, strlen, strcmp, strerror. */
 #include <unistd.h>    /* read, close, STDIN_FILENO. */
+
+#ifdef MODULE_FS_TOOL
+#include "fs_tool_io.h" /* Bounded typed package capability. */
+
+/* Purpose: Apply the typed workspace operation without process stdio.
+ * Args: resource is borrowed; lines is bounded; out starts empty.
+ * Rets: 0 success, -1 resource or I/O failure.
+ */
+static int head_fs_run(int resource, size_t lines, aishell_fs_result *out)
+{
+    if (lines > AISHELL_FS_LINES_MAX || fs_tool_read(resource, out))
+        return -1;
+    size_t end = 0;
+    while (end < out->length && lines) {
+        if (out->data[end++] == '\n')
+            --lines;
+    }
+    out->length = end;
+    return 0;
+}
+
+const aishell_fs_tool_v1 cmd_head_fs_tool = {
+    sizeof(aishell_fs_tool_v1), AISHELL_FS_TOOL_V1, &cmd_head_spec,
+    "Read first lines from a workspace file (4096-byte input); return base64.",
+    AISHELL_FS_LINES, head_fs_run, NULL
+};
+
+#endif
 
 enum { HELP, COUNT, JSON, INPUT, END, ARG_COUNT };
 
@@ -231,10 +260,29 @@ static void head_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Describe repeatable line counts without a storage limit.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int head_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table, 1) == 0) {
+        ((struct arg_str *)table[COUNT])->hdr.maxcount = INT_MAX;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_head_spec = {
     .name = "head",
     .summary = "Show the first lines of a file or stream.",
     .long_help = "Select a finite prefix; optionally emit UTF-8 JSON.",
     .run = head_run,
     .print_usage = head_usage,
+    .visit_metadata = head_metadata,
 };

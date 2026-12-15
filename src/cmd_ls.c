@@ -1,26 +1,18 @@
 #define _XOPEN_SOURCE 700
-#include "cmd_ls.h"    /* cmd_spec_t, FILE. */
-#include "cmd_lines.h" /* lines_write, lines_utf8, lines_quote. */
-#include <argtable3.h> /* Argument definitions, parsing, help, cleanup. */
-#include <dirent.h>    /* DIR, opendir, readdir, dirfd, closedir. */
-#include <errno.h>     /* errno, EIO, ENOMEM, EILSEQ. */
-#include <fcntl.h>     /* AT_SYMLINK_NOFOLLOW. */
-#include <inttypes.h>  /* intmax_t, uintmax_t, PRIdMAX, PRIuMAX. */
-#include <stdint.h>    /* SIZE_MAX. */
-#include <stdio.h>     /* fputs, fprintf, snprintf, fflush, ferror, clearerr. */
-#include <stdlib.h>    /* malloc, realloc, free, qsort. */
-#include <string.h>    /* memcpy, strcmp, strlen, strdup, strerror. */
-#include <sys/stat.h>  /* lstat, fstatat, struct stat, mode_t, S_IS* macros. */
+#include "cmd_ls.h"       /* cmd_spec_t, ls_entry, ls_listing, ls_row. */
+#include "cmd_metadata.h" /* cmd_help_export. */
+#include "cmd_lines.h"    /* lines_write, lines_utf8, lines_quote. */
+#include <argtable3.h>    /* Argument definitions, parsing, help, cleanup. */
+#include <dirent.h>       /* DIR, opendir, readdir, dirfd, closedir. */
+#include <errno.h>        /* errno, E2BIG, EIO, ENOMEM, EILSEQ. */
+#include <fcntl.h>        /* AT_SYMLINK_NOFOLLOW. */
+#include <inttypes.h>     /* intmax_t, uintmax_t, PRIdMAX, PRIuMAX. */
+#include <stdint.h>       /* SIZE_MAX. */
+#include <stdio.h>    /* fputs, fprintf, snprintf, fflush, ferror, clearerr. */
+#include <stdlib.h>   /* malloc, realloc, free, qsort. */
+#include <string.h>   /* memcpy, strcmp, strlen, strdup, strerror. */
+#include <sys/stat.h> /* lstat, fstatat, struct stat, mode_t, S_IS* macros. */
 
-struct entry {
-    char *name;
-    struct stat info;
-};
-struct listing {
-    struct entry *entries;
-    size_t count;
-    size_t capacity;
-};
 enum { HELP, ALL, LONG, SINGLE, JSON, FILE_ARG, END, ARG_COUNT };
 
 /* Purpose: Define the parser and help in one invocation-local table.
@@ -58,33 +50,33 @@ static void help_print(FILE *out, void **table)
  * Args: list holds owned names and entry storage.
  * Rets: void.
  */
-static void listing_free(struct listing *list)
+void ls_listing_free(struct ls_listing *list)
 {
     for (size_t i = 0; i < list->count; ++i)
         free(list->entries[i].name);
     free(list->entries);
+    *list = (struct ls_listing){0};
 }
 
 /* Purpose: Append a copied name with checked dynamic storage growth.
- * Args: list owns storage; name and info are borrowed entry data.
+ * Args: list owns storage; capacity counts its slots; name and info are data.
  * Rets: Zero on success, -1 with errno on failure.
  */
-static int listing_add(struct listing *list, const char *name,
-                       const struct stat *info)
+static int listing_add(struct ls_listing *list, size_t *capacity,
+                       const char *name, const struct stat *info)
 {
-    if (list->count == list->capacity) {
-        size_t capacity = list->capacity == 0 ? 16 : list->capacity * 2;
-        if (capacity < list->capacity ||
-            capacity > SIZE_MAX / sizeof(*list->entries)) {
+    if (list->count == *capacity) {
+        size_t slots = *capacity == 0 ? 16 : *capacity * 2;
+        if (slots < *capacity || slots > SIZE_MAX / sizeof(*list->entries)) {
             errno = ENOMEM;
             return -1;
         }
-        struct entry *next =
-            realloc(list->entries, capacity * sizeof(*list->entries));
+        struct ls_entry *next =
+            realloc(list->entries, slots * sizeof(*list->entries));
         if (next == NULL)
             return -1;
         list->entries = next;
-        list->capacity = capacity;
+        *capacity = slots;
     }
     char *copy = strdup(name);
     if (copy == NULL)
@@ -94,58 +86,89 @@ static int listing_add(struct listing *list, const char *name,
     return 0;
 }
 
-/* Purpose: Gather a file operand or directory contents before any output.
- * Args: path is borrowed; list owns results; all enables hidden names.
- * Rets: Zero on success, -1 with errno on failure.
- * Notes: Directory access may update atime; never read file contents.
- */
-static int listing_read(const char *path, struct listing *list, int all)
-{
-    struct stat info;
-    if (lstat(path, &info) != 0)
-        return -1;
-    if (!S_ISDIR(info.st_mode))
-        return listing_add(list, path, &info);
-    DIR *dir = opendir(path);
-    if (dir == NULL)
-        return -1;
-    int result = 0;
-    int error = 0;
-    for (;;) {
-        errno = 0;
-        struct dirent *item = readdir(dir);
-        if (item == NULL) {
-            error = errno;
-            result = error == 0 ? 0 : -1;
-            break;
-        }
-        if (!all && item->d_name[0] == '.')
-            continue;
-        if (fstatat(dirfd(dir), item->d_name, &info, AT_SYMLINK_NOFOLLOW) !=
-                0 ||
-            listing_add(list, item->d_name, &info) != 0) {
-            error = errno;
-            result = -1;
-            break;
-        }
-    }
-    if (closedir(dir) != 0 && result == 0) {
-        error = errno;
-        result = -1;
-    }
-    errno = error;
-    return result;
-}
-
 /* Purpose: Compare names using unsigned-byte lexical order.
  * Args: left and right point to entries.
  * Rets: Negative, zero, positive according to name ordering.
  */
 static int entry_compare(const void *left, const void *right)
 {
-    const struct entry *a = left;
-    const struct entry *b = right;
+    const struct ls_entry *a = left;
+    const struct ls_entry *b = right;
     return strcmp(a->name, b->name);
+}
+
+/* Purpose: Collect and sort typed rows before publishing the result.
+ * Args: dir is borrowed; all enables hidden names; max_examined is an
+ *       optional scan limit; out receives ownership on success.
+ * Rets: Zero on success, -1 with errno on failure.
+ * Notes: Directory access may update atime; never read file contents.
+ */
+int ls_collect_dir(DIR *dir, bool all, const size_t *max_examined,
+                   struct ls_listing *out)
+{
+    struct ls_listing list = {0};
+    size_t capacity = 0;
+    size_t remaining = max_examined == NULL ? 0 : *max_examined;
+    int error;
+    for (;;) {
+        errno = 0;
+        struct dirent *item = readdir(dir);
+        if (item == NULL) {
+            if (errno != 0)
+                goto failure;
+            break;
+        }
+        if (max_examined != NULL) {
+            if (remaining == 0) {
+                errno = E2BIG;
+                goto failure;
+            }
+            --remaining;
+        }
+        if (!all && item->d_name[0] == '.')
+            continue;
+        struct stat info;
+        if (fstatat(dirfd(dir), item->d_name, &info, AT_SYMLINK_NOFOLLOW) !=
+                0 ||
+            listing_add(&list, &capacity, item->d_name, &info) != 0)
+            goto failure;
+    }
+    if (list.count > 1)
+        qsort(list.entries, list.count, sizeof(*list.entries), entry_compare);
+    *out = list;
+    return 0;
+
+failure:
+    error = errno;
+    ls_listing_free(&list);
+    errno = error;
+    return -1;
+}
+
+/* Purpose: Gather one CLI operand before any output.
+ * Args: path is borrowed; list receives results; all enables hidden names.
+ * Rets: Zero on success, -1 with errno on failure.
+ */
+static int listing_read(const char *path, struct ls_listing *list, bool all)
+{
+    struct stat info;
+    if (lstat(path, &info) != 0)
+        return -1;
+    if (!S_ISDIR(info.st_mode)) {
+        size_t capacity = 0;
+        return listing_add(list, &capacity, path, &info);
+    }
+    DIR *dir = opendir(path);
+    if (dir == NULL)
+        return -1;
+    int result = ls_collect_dir(dir, all, NULL, list);
+    int error = errno;
+    if (closedir(dir) != 0 && result == 0) {
+        error = errno;
+        result = -1;
+    }
+    errno = error;
+    return result;
 }
 
 /* Purpose: Identify the type character in a permissions row.
@@ -239,35 +262,58 @@ static const char *type_name(mode_t mode)
     }
 }
 
+/* Purpose: Supply the shared typed JSON fields for an entry.
+ * Args: entry owns the metadata and name.
+ * Rets: JSON fields, borrowing the name.
+ */
+static struct ls_row entry_fields(const struct ls_entry *entry)
+{
+    return (struct ls_row){entry->name, type_name(entry->info.st_mode),
+                           (intmax_t)entry->info.st_size,
+                           (intmax_t)entry->info.st_mtime};
+}
+
+/* Purpose: Supply JSON fields with a validated name.
+ * Args: entry owns metadata and name; row receives borrowed fields.
+ * Rets: Zero on success, -1 with EILSEQ on invalid UTF-8.
+ */
+int ls_entry_row(const struct ls_entry *entry, struct ls_row *row)
+{
+    if (!lines_utf8((const unsigned char *)entry->name,
+                    strlen(entry->name))) {
+        errno = EILSEQ;
+        return -1;
+    }
+    *row = entry_fields(entry);
+    return 0;
+}
+
 /* Purpose: Emit JSON only after validating every selected name.
  * Args: list holds sorted entries with metadata.
  * Rets: Zero on success, -1 with errno on encoding or output failure.
  * Notes: Output errors may leave a partial array; lookup errors cannot.
  */
-static int listing_json(const struct listing *list)
+static int listing_json(const struct ls_listing *list)
 {
     for (size_t i = 0; i < list->count; ++i) {
-        const char *name = list->entries[i].name;
-        if (!lines_utf8((const unsigned char *)name, strlen(name))) {
-            errno = EILSEQ;
+        struct ls_row row;
+        if (ls_entry_row(&list->entries[i], &row) != 0)
             return -1;
-        }
     }
     if (lines_write((const unsigned char *)"[", 1) != 0)
         return -1;
     for (size_t i = 0; i < list->count; ++i) {
-        const struct entry *item = &list->entries[i];
+        struct ls_row row = entry_fields(&list->entries[i]);
         const char *prefix = i == 0 ? "{\"name\":" : ",{\"name\":";
         if (lines_write((const unsigned char *)prefix, strlen(prefix)) != 0 ||
-            lines_quote((const unsigned char *)item->name,
-                        strlen(item->name)) != 0)
+            lines_quote((const unsigned char *)row.name,
+                        strlen(row.name)) != 0)
             return -1;
         char buffer[256];
         int count = snprintf(
             buffer, sizeof(buffer),
             ",\"type\":\"%s\",\"size\":%" PRIdMAX ",\"mtime\":%" PRIdMAX "}",
-            type_name(item->info.st_mode), (intmax_t)item->info.st_size,
-            (intmax_t)item->info.st_mtime);
+            row.type, row.size, row.mtime);
         if (count < 0 || (size_t)count >= sizeof(buffer)) {
             errno = EIO;
             return -1;
@@ -282,7 +328,8 @@ static int listing_json(const struct listing *list)
  * Args: list holds sorted entries; long_format and json select formatting.
  * Rets: Zero on success, -1 with errno on failure.
  */
-static int listing_print(const struct listing *list, int long_format, int json)
+static int listing_print(const struct ls_listing *list, int long_format,
+                         int json)
 {
     if (json)
         return listing_json(list);
@@ -314,8 +361,11 @@ static int ls_run(int argc, char **argv)
             return 2;
         }
     }
+    int export_status = cmd_help_export(&cmd_ls_spec, argc, argv);
+    if (export_status >= 0)
+        return export_status;
     void *table[ARG_COUNT] = {0};
-    struct listing list = {0};
+    struct ls_listing list = {0};
     char **copy = NULL;
     int status = 1;
     if (arguments_build(table) != 0)
@@ -341,12 +391,9 @@ static int ls_run(int argc, char **argv)
     } else {
         struct arg_file *file = table[FILE_ARG];
         const char *path = file->count == 0 ? "." : file->filename[0];
-        if (listing_read(path, &list, ((struct arg_lit *)table[ALL])->count) !=
-            0)
+        bool all = ((struct arg_lit *)table[ALL])->count != 0;
+        if (listing_read(path, &list, all) != 0)
             goto failure;
-        if (list.count > 1)
-            qsort(list.entries, list.count, sizeof(*list.entries),
-                  entry_compare);
         if (listing_print(&list, ((struct arg_lit *)table[LONG])->count,
                           ((struct arg_lit *)table[JSON])->count) != 0)
             goto failure;
@@ -356,7 +403,7 @@ static int ls_run(int argc, char **argv)
 failure:
     fprintf(stderr, "ls: %s\n", strerror(errno));
 done:
-    listing_free(&list);
+    ls_listing_free(&list);
     free(copy);
     arg_freetable(table, ARG_COUNT);
     return status;
@@ -374,9 +421,23 @@ static void ls_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Expose the logical argument table to documentation exporters.
+ * Args: visit borrows the table; context is passed unchanged.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int ls_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int result = arguments_build(table) == 0 && visit(table, context) == 0;
+    arg_freetable(table, ARG_COUNT);
+    return result ? 0 : -1;
+}
+
 cmd_spec_t cmd_ls_spec = {"ls",
                           "List directory contents.",
                           "List one directory or file in byte order.",
                           ls_run,
                           ls_usage,
-                          NULL};
+                          ls_metadata};

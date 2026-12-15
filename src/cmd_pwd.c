@@ -153,9 +153,45 @@ static void pwd_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Export the same options used by the parser.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int pwd_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int ok = arguments_build(table) == 0 && visit(table, context) == 0;
+    arg_freetable(table, ARG_COUNT);
+    return ok ? 0 : -1;
+}
+
+#ifdef MODULE_FS_TOOL
+#include "fs_tool_abi.h" /* Bounded typed package capability. */
+
+/* Purpose: Identify the explicitly selected virtual workspace root.
+ * Args: resource is pinned; lines is unused; result starts empty.
+ * Rets: 0 for a directory resource, -1 otherwise. Never report process cwd.
+ */
+static int pwd_fs_run(int resource, size_t lines, aishell_fs_result *result)
+{
+    (void)lines;
+    return fstat(resource, &result->info) == 0 &&
+           S_ISDIR(result->info.st_mode) ? 0 : -1;
+}
+
+const aishell_fs_tool_v1 cmd_pwd_fs_tool = {
+    sizeof(aishell_fs_tool_v1), AISHELL_FS_TOOL_V1, &cmd_pwd_spec,
+    "Identify the workspace root, not the process working directory.",
+    AISHELL_FS_IDENTITY, pwd_fs_run, NULL
+};
+
+#endif
+
 cmd_spec_t cmd_pwd_spec = {"pwd",
                            "Print physical working directory.",
                            "Print physical working directory; ignore PWD.",
                            pwd_run,
                            pwd_usage,
-                           NULL};
+                           pwd_metadata};

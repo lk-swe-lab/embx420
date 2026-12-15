@@ -30,6 +30,10 @@ static int exit_run(int argc, char **argv)
 }
 
 cmd_spec_t cmd_exit_spec = {
-    "exit",     "Leave the loop with the last command status.",
-    NULL,       exit_run,
-    exit_usage, NULL};
+    "exit",     
+    "Leave the loop with the last command status.",
+    NULL,       
+    exit_run,
+    exit_usage, 
+    NULL
+};

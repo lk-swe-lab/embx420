@@ -1,14 +1,22 @@
+/* Summary: Read the local catalog and handle package discovery and loading.
+ * Purpose: Separate listing available packages from loading their code.
+ */
+
 #define _GNU_SOURCE
+#include "pkg_native.h"
+#include "host_pkg_selection.h"
 #include "host_catalog.h"   /* Host controls and local catalogue. */
 #include "module_runtime.h" /* Transactional module API. */
 #include "module_usage.h"   /* Argtable-free authoritative usage. */
 #include "pkg_record.h"     /* Complete data-only bundle validation. */
 #include "pkg_schema.h"     /* Decoded field access. */
 #include "pkg_fs.h"         /* No-follow bounded file access. */
+#include <fcntl.h>          /* AT_SYMLINK_NOFOLLOW. */
 #include <errno.h>          /* errno, ENOENT. */
 #include <stdio.h>          /* Streams and formatting. */
 #include <stdlib.h>         /* getenv, free, strdup, qsort. */
 #include <string.h>         /* String comparisons and path splitting. */
+#include <sys/stat.h>       /* fstat, struct stat. */
 #include <unistd.h>         /* readlink, close. */
 
 static pj_value *catalog;
@@ -161,6 +169,43 @@ int host_catalog_init(const char *file)
 
 /* Purpose: Query mode. Args: none. Rets: catalogue initialized flag. */
 int host_catalog_ready(void) { return ready; }
+
+/* Purpose: Refuse to remove a bundle in the current catalog.
+ * Args: release borrows the pinned installed directory.
+ * Rets: Nonzero for overlap or an unverified directory identity.
+ */
+int host_catalog_protects(int release)
+{
+    if (catalog == NULL)
+        return 0;
+    struct stat installed;
+    if (fstat(release, &installed) != 0)
+        return 1;
+    const pj_value *packages = pj_get(catalog, "packages");
+    for (const pj_value *p = packages->child; p; p = p->next) {
+        const char *path = pkg_text(p, "path");
+        struct stat named, pinned;
+        if (fstatat(directory, path, &named, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT)
+                continue;
+            return 1;
+        }
+        if (!S_ISDIR(named.st_mode) ||
+            (named.st_dev == installed.st_dev &&
+             named.st_ino == installed.st_ino))
+            return 1;
+        int fd = pkg_child_dir(directory, path, 0, 0);
+        if (fd < 0)
+            return 1;
+        int verified = fstat(fd, &pinned) == 0 &&
+                       named.st_dev == pinned.st_dev &&
+                       named.st_ino == pinned.st_ino &&
+                       pkg_dirs_disjoint(release, fd);
+        if (close(fd) != 0 || !verified)
+            return 1;
+    }
+    return 0;
+}
 
 /* Purpose: Escape JSON bytes. Args: borrowed text. Rets: void. */
 static void text_write(const char *text)
@@ -315,6 +360,46 @@ static int equal(const pj_value *a, const pj_value *b)
     return 1;
 }
 
+/* Purpose: Validate all data, then publish a trusted bundle in place.
+ * Args: name is an exact catalogue name. Rets: 0 loaded, 1 rejected.
+ * Notes: Native constructors may run only after all record data is valid.
+ */
+static int acquire(const char *name)
+{
+    const pj_value *packages = pj_get(catalog, "packages");
+    const pj_value *entry = packages ? packages->child : NULL;
+    while (entry && strcmp(pkg_text(entry, "name"), name))
+        entry = entry->next;
+    if (entry == NULL)
+        return failure("package is not available");
+    int fd = pkg_child_dir(directory, pkg_text(entry, "path"), 0, 0);
+    pkg_record record = {0};
+    int result = 1;
+    if (fd < 0 || record_read(fd, &record, 0, 0))
+        goto done;
+    const pj_value *schema = pj_get(record.manifest, "schema_version");
+    if (strcmp(schema->text, "3") || strcmp(record.name, name) ||
+        strcmp(record.version, pkg_text(entry, "version")) ||
+        strcmp(record.description, pkg_text(entry, "description")) ||
+        !equal(pj_get(record.manifest, "commands"), pj_get(entry, "commands")))
+        goto done;
+    if (module_runtime_retired(name, record.version)) {
+        failure("release retired in this process; restart required");
+        goto done;
+    }
+    if (pkg_native_acquire(fd, &record) == 0) {
+        pkg_selection_request request = {record.name, record.version};
+        result = host_pkg_activate_exact(request) != PKG_SELECTION_OK;
+    }
+done:
+    if (fd >= 0 && close(fd))
+        result = 1;
+    record_free(&record);
+    if (result)
+        return failure("cannot load bundle: data/identity/ABI/conflict");
+    return 0;
+}
+
 /* Purpose: Verify native usage. Args: borrowed spec/data. Rets: boolean. */
 static int usage_matches(const cmd_spec_t *spec, const pj_value *expected)
 {
@@ -358,6 +443,7 @@ int host_catalog_load(const char *name)
         goto done;
     char storage[16][4096];
     const char *paths[16], *names[16];
+    const cmd_spec_t *specs[16];
     size_t count = 0;
     const aishell_host_v1 *api = module_runtime_api();
     for (const pj_value *p = pj_get(entry, "commands")->child; p; p = p->next) {
@@ -369,6 +455,13 @@ int host_catalog_load(const char *name)
         paths[count] = storage[count];
         names[count++] = p->text;
     }
+    char release[4096];
+    int n = snprintf(release, sizeof(release), "%s/%s", base,
+                     pkg_text(entry, "path"));
+    if (n < 0 || (size_t)n >= sizeof(release) ||
+        module_runtime_package_restart(name, record.version, release,
+                                       MODULE_ROUTE_CATALOG))
+        goto done;
     /* Conflict checks precede native inspection. Publication is atomic. */
     for (size_t i = 0; i < count; ++i) {
         const cmd_spec_t *old = api->find(api->context, names[i]);
@@ -386,9 +479,13 @@ int host_catalog_load(const char *name)
         if (spec == NULL || strcmp(spec->name, names[i]) ||
             !usage_matches(spec, metadata))
             goto done;
+        specs[i] = spec;
     }
-    result = api->activate(api->context, record.name, record.version, paths,
-                           names, count, 1) != 0;
+    module_package_change change = {0};
+    result = module_runtime_prepare_exact(&change, record.name, record.version,
+                                          paths, specs, count,
+                                          MODULE_ROUTE_CATALOG) != 0;
+    module_runtime_finish_package(&change, !result);
 done:
     if (fd >= 0 && close(fd))
         result = 1;
@@ -398,33 +495,102 @@ done:
     return 0;
 }
 
+/* Purpose: Load every catalog package in its listed order.
+ * Args: none.
+ * Rets: 0 loaded, 1 at the first failure. Earlier loads remain available.
+ */
+static int load_all(void)
+{
+    const pj_value *packages = pj_get(catalog, "packages");
+    for (const pj_value *p = packages ? packages->child : NULL; p;
+         p = p->next) {
+        const char *name = pkg_text(p, "name");
+        if (acquire(name)) {
+            fprintf(stderr, "aishell: load all stopped at %s\n", name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Purpose: Print host-only help. Args: none. Rets: stream status. */
 int host_catalog_help(void)
 {
     puts("Usage: aishell [--catalog FILE] [--load NAME]... [COMMAND [ARG]...]\n"
          "       aishell --available-json | --loaded-json | --help\n"
-         "Controls: :available [--json], :loaded [--json], :load NAME, :quit\n"
+         "Commands: pkg available [--json], pkg loaded [--json],\n"
+         "          pkg load NAME, exit\n"
+         "Use pkg load all to load every catalog package in order.\n"
+         "On failure, loading stops; earlier loads remain available.\n"
          "The host starts empty. Loads affect this session only.\n"
          "Catalogue listing reads data only.\n"
          "Local native modules are trusted.\n"
-         "No external commands or PATH fallback are supported.");
+         "Use --external NAME=/absolute/path for a trusted executable.\n"
+         "Use --no-mcp to skip starting the private MCP listener.\n"
+         "Use --mcp-start RUN WORKSPACE to start an explicit loop service.\n"
+         "Use --mcp-start-files RUN WORKSPACE to allow workspace file writes.\n"
+         "File writes require an explicitly selected owned 0700 workspace.\n"
+         "Repeat --external for more names. No PATH fallback is used.");
     return fflush(stdout) || ferror(stdout) ? 1 : 0;
 }
 
-/* Purpose: Route reserved controls. Args: borrowed invocation. Rets: status. */
+/* Purpose: Identify parent-only host commands without running them.
+ * Args: argc/argv borrow validated shell tokens. Rets: Nonzero if reserved.
+ */
+int host_catalog_is_control(int argc, char **argv)
+{
+    if (!strcmp(argv[0], "exit") || !strcmp(argv[0], "mcp"))
+        return 1;
+    return !strcmp(argv[0], "pkg") &&
+           (argc == 1 || !strcmp(argv[1], "available") ||
+            !strcmp(argv[1], "loaded") || !strcmp(argv[1], "load") ||
+            !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
+}
+
+/* Purpose: Route host commands, leaving other pkg operations to its module.
+ * Args: Borrowed invocation; stop/previous carry loop state.
+ * Rets: Shell status, or -1 for a command not handled here.
+ */
 int host_catalog_control(int argc, char **argv, int *stop, int previous)
 {
-    if (argv[0][0] != ':')
+    if (!host_catalog_is_control(argc, argv))
         return -1;
-    if (!strcmp(argv[0], ":quit") && argc == 1) {
+    const aishell_host_v1 *api = module_runtime_api();
+    const cmd_spec_t *pkg = api->find(api->context, "pkg");
+    /* Keep loaded pkg help, metadata parity, and its argument diagnostics. */
+    if (!strcmp(argv[0], "pkg") && pkg &&
+        (argc == 1 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")))
+        return -1;
+    if (!strcmp(argv[0], "mcp")) {
+        fputs("aishell: mcp requires the shell loop\n", stderr);
+        return 2;
+    }
+    if (!strcmp(argv[0], "exit")) {
+        if (argc != 1) {
+            fputs("main: usage: exit\n", stderr);
+            return 2;
+        }
         *stop = 1;
         return previous;
     }
-    if (!strcmp(argv[0], ":load") && argc == 2)
-        return host_catalog_load(argv[1]);
-    if ((!strcmp(argv[0], ":available") || !strcmp(argv[0], ":loaded")) &&
-        (argc == 1 || (argc == 2 && !strcmp(argv[1], "--json"))))
-        return host_catalog_list(!strcmp(argv[0], ":loaded"), argc == 2);
-    fputs("aishell: invalid host control; use --help\n", stderr);
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        puts("Usage: pkg available [--json]\n"
+             "       pkg loaded [--json]\n"
+             "       pkg load NAME\n"
+             "Use pkg load all to load every catalog package in order.\n"
+             "Loads affect this session only. Native modules are trusted.\n"
+             "Other package operations need the loaded pkg command.");
+        return fflush(stdout) || ferror(stdout) ? 1 : 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "load") && argc == 3) {
+        if (!strcmp(argv[2], "all"))
+            return load_all();
+        return acquire(argv[2]);
+    }
+    if (argc >= 2 &&
+        (!strcmp(argv[1], "available") || !strcmp(argv[1], "loaded")) &&
+        (argc == 2 || (argc == 3 && !strcmp(argv[2], "--json"))))
+        return host_catalog_list(!strcmp(argv[1], "loaded"), argc == 3);
+    fputs("aishell: invalid host control; use pkg --help\n", stderr);
     return 2;
 }
