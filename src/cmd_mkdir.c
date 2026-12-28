@@ -10,6 +10,33 @@
 #include <string.h>    /* memcpy, strlen, strdup, strerror. */
 #include <sys/stat.h>  /* mkdir, stat, chmod, struct stat, S_ISDIR. */
 
+#ifdef MODULE_FS_TOOL
+#include "fs_tool_abi.h" /* Bounded typed package capability. */
+
+/* Purpose: Create one new child without replacing any existing entry.
+ * Args: workspace/path select a validated child; other inputs are unused.
+ * Rets: 0 success, -1 failure; out records an irreversible creation.
+ */
+static int mkdir_fs_write(int workspace, const char *path,
+                          const char *destination, int source,
+                          aishell_fs_result *out)
+{
+    (void)destination;
+    (void)source;
+    if (mkdirat(workspace, path, 0700))
+        return -1;
+    out->committed = 1;
+    return 0;
+}
+
+const aishell_fs_tool_v1 cmd_mkdir_fs_tool = {
+    sizeof(aishell_fs_tool_v1), AISHELL_FS_TOOL_V1, &cmd_mkdir_spec,
+    "Create one new workspace child directory; refuse existing entries.",
+    AISHELL_FS_CREATE, NULL, mkdir_fs_write
+};
+
+#endif
+
 enum { HELP, PARENTS, JSON, PATHS, END, ARG_COUNT };
 
 /* Purpose: Define parser and help using invocation-owned entries.
@@ -251,10 +278,30 @@ static void mkdir_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Describe the required, repeatable directory operand.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int mkdir_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table, 1) == 0) {
+        struct arg_file *paths = table[PATHS];
+        paths->hdr.mincount = 1;
+        paths->hdr.maxcount = INT_MAX;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_mkdir_spec = {
     "mkdir",
     "Create directories.",
     "Create directories with optional parents and JSON.",
     mkdir_run,
     mkdir_usage,
-    NULL};
+    mkdir_metadata};

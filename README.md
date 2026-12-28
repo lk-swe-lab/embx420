@@ -1,34 +1,39 @@
 # AiShell
 
-A small host that starts with no command packages loaded.
-The package catalog is separate. Select only the tools you need.
-No command code is linked into the host. Native packages are trusted code.
+One C shell host with explicitly loaded command packages and an optional MCP
+service. The model client runs on the laptop, not on the Pico.
 
 ## Build and run
 
+Install the [dependencies](docs/development/dependencies.md), then run:
+
 ```sh
 make
-make catalog
-export AISHELL_CATALOG="$PWD/build/catalog-0.3.1/catalog.json"
-./build/aishell
+make aishell         # load all packages
+make aishell-blank   # start without packages
+make test
 ```
 
-Use `:available`, `:load pwd`, `pwd`, `:loaded`, and `:quit` in the shell.
-For an agent: `./build/aishell --load pwd pwd`.
-See [host controls and limits](docs/HOST.md).
+The prompt is `$ `. Use `pkg available`, `pkg loaded`, `pkg load hello`,
+`hello --name learner`, and `exit`. Use `@` for a model proposal; it requires
+separate client authentication and exact `yes` before a tool call.
 
-## Demos
+## Project layout
 
-```sh
-python3 demo/catalog-demo.py
-make -C sidequests/lean-ai-shell test
-./sidequests/lean-ai-shell/demo.sh
-```
+- `src/`: host, package callbacks, and ABI headers.
+- `grammar/`: BNFC shell grammar.
+- `packages/`: package input fixtures.
+- `scripts/`: build and laptop helper tools.
+- `tests/`: regression tests and fault fixtures.
+- `docs/`: guides, board notes, and clearly marked history.
+- `build/`: local dependencies and generated outputs; not published.
 
-The separate pipe demo needs `strace`. Both demos need an absolute, existing
-`TMPDIR`. The main shell has no pipes or job control.
+Start with the [documentation index](docs/README.md).
+Use branches for experiments; do not create parallel project directories.
 
-[Shell guide](docs/commands/shell.md) · [Packages](docs/commands/pkg.md) ·
-[Build setup](docs/TESTING.md) · [Demo steps](demo/README.md) ·
-[Status](docs/STATUS.md) · [AI log](ai_log/README.md) ·
-[Earlier learning shell](sidequests/manual-shell/README.md)
+## Limits
+
+Native package removal hides routes and removes proven owned files. It does
+not unload retained code. Reuse of a removed identity needs a fresh process.
+Pico connection, deployment, and runtime checks are separate from laptop tests.
+No board acceptance is claimed by this cleanup.

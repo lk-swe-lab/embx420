@@ -596,10 +596,30 @@ static void replace_usage(FILE *out)
     arg_freetable(table, ARG_COUNT);
 }
 
+/* Purpose: Export options and the required edit operands.
+ * Args: visit borrows the table; context passes to the visitor.
+ * Rets: 0 on success, -1 on failure.
+ */
+static int edit_replace_metadata(cmd_metadata_visitor visit, void *context)
+{
+    if (visit == NULL)
+        return -1;
+    void *table[ARG_COUNT] = {0};
+    int status = -1;
+    if (arguments_build(table) == 0) {
+        ((struct arg_file *)table[FILE_ARG])->hdr.mincount = 1;
+        ((struct arg_str *)table[PATTERN])->hdr.mincount = 1;
+        ((struct arg_str *)table[REPLACEMENT])->hdr.mincount = 1;
+        status = visit(table, context) == 0 ? 0 : -1;
+    }
+    arg_freetable(table, ARG_COUNT);
+    return status;
+}
+
 cmd_spec_t cmd_edit_replace_spec = {
     "edit-replace",
     "Replace all matches using staged file editing.",
     "Replace nonoverlapping whole-file ERE or literal matches in FILE.",
     replace_run,
     replace_usage,
-    NULL};
+    edit_replace_metadata};

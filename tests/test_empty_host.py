@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,13 +19,9 @@ class EmptyHost(unittest.TestCase):
         if selected:
             cls.program = Path(selected).absolute()
             return
-        sources = ['main.c', 'shell.c', 'shell_input.c', 'module_runtime.c']
-        if (ROOT / 'src/host_catalog.c').exists():
-            sources += ['host_catalog.c', 'pkg_store.c', 'pkg_fs.c',
-                        'pkg_schema.c', 'pkg_json.c', 'module_usage.c']
-        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Isrc',
-                        *['src/' + s for s in sources], '-ldl',
-                        '-o', str(cls.program)], cwd=ROOT, check=True)
+        # Use the release build rules but no catalog beside the test binary.
+        subprocess.run(['make', 'build/aishell'], cwd=ROOT, check=True)
+        shutil.copy2(ROOT / 'build/aishell', cls.program)
 
     @classmethod
     def tearDownClass(cls):
@@ -37,7 +34,7 @@ class EmptyHost(unittest.TestCase):
         self.env = {'HOME': str(self.home), 'PATH': '/nonexistent'}
 
     def run_host(self, *args, data=None):
-        return subprocess.run([str(self.program), *args], input=data,
+        return subprocess.run([str(self.program), '--no-mcp', *args], input=data,
                               capture_output=True, env=self.env,
                               cwd=self.home, timeout=10)
 
@@ -53,8 +50,8 @@ class EmptyHost(unittest.TestCase):
     def test_host_help_and_quit_preserve_status(self):
         result = self.run_host('--help')
         self.assertEqual(result.returncode, 0)
-        self.assertIn(b':load NAME', result.stdout)
-        result = self.run_host(data=b'unknown\n:quit\nunknown\n')
+        self.assertIn(b'pkg load NAME', result.stdout)
+        result = self.run_host(data=b'unknown\nexit\nunknown\n')
         self.assertEqual(result.returncode, 127)
         self.assertEqual(result.stdout, b'')
         self.assertEqual(result.stderr.count(b'unknown command'), 1)
@@ -74,13 +71,14 @@ class EmptyHost(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['packages'], [entry])
         result = self.run_host('--catalog', str(path), data=(
-            b':available --json\n:loaded --json\n:quit\n'))
+            b'pkg available --json\npkg loaded --json\nexit\n'))
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = result.stdout.splitlines()
         self.assertEqual(json.loads(rows[0])['packages'], [entry])
         self.assertEqual(json.loads(rows[1])['packages'], [])
 
-    def bundle(self, name='sample', commands=('sample',), abi=1):
+    def bundle(self, name='sample', commands=('sample',), abi=1, *,
+               run_body='(void)argc; (void)argv; puts("ran"); return 7;'):
         bundle = self.home / (name + '-1.0.0')
         for folder in ('lib', 'docs', 'metadata'):
             (bundle / folder).mkdir(parents=True, exist_ok=True)
@@ -90,13 +88,14 @@ class EmptyHost(unittest.TestCase):
 #include "module_abi.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 __attribute__((constructor)) static void marker(void) {
     const char *path = getenv("MARKER");
     FILE *out = path ? fopen(path, "a") : NULL;
     if (out) { fputs("loaded\\n", out); fclose(out); }
 }
 static int run(int argc, char **argv) {
-    (void)argc; (void)argv; puts("ran"); return 7;
+    RUN_BODY
 }
 static void usage(FILE *out) { fputs("sample\\n", out); }
 static const cmd_spec_t spec = {
@@ -111,7 +110,8 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
     };
     return &descriptor;
 }
-'''.replace('COMMAND', command).replace('ABI,', str(abi) + ','))
+'''.replace('COMMAND', command).replace('ABI,', str(abi) + ',')
+               .replace('RUN_BODY', run_body))
             subprocess.run(['cc', '-shared', '-fPIC', '-Isrc', str(source),
                             '-o', str(bundle / 'lib' / (command + '.so'))],
                            cwd=ROOT, check=True)
@@ -154,12 +154,76 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
         self.assertEqual(json.loads(result.stdout)['packages'], [
             {'name': 'sample', 'version': '1.0.0', 'commands': ['sample']}])
         result = self.run_host('--catalog', str(path), data=(
-            b':load sample\nsample\n:quit\n'))
+            b'pkg load sample\nsample\nexit\n'))
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stdout, b'ran\n')
         self.assertEqual(self.run_host('--catalog', str(path),
                                       'sample').returncode, 127)
-        self.assertFalse((self.home / '.mysh').exists())
+        self.assertTrue((self.home / '.mysh/pkgs/sample-1.0.0').is_dir())
+
+    def test_startup_load_all_reuses_catalog_order_and_failure_policy(self):
+        first = self.bundle('alpha', ('alpha',))
+        last = self.bundle('zeta', ('zeta',))
+        path = self.catalog([first, last])
+        result = self.run_host('--catalog', str(path), '--load', 'all',
+                               '--load', 'all', '--loaded-json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([p['name'] for p in json.loads(result.stdout)['packages']],
+                         ['alpha', 'zeta'])
+        missing = dict(last, name='missing', path='missing-1.0.0',
+                       commands=['missing'])
+        path = self.catalog([first, missing, last])
+        result = self.run_host('--catalog', str(path), '--load', 'all',
+                               data=b'alpha\n')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b'')
+        self.assertIn(b'load all stopped at missing', result.stderr)
+        path = self.catalog([])
+        result = self.run_host('--catalog', str(path), '--load', 'all',
+                               '--loaded-json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['packages'], [])
+
+    def test_load_all_keeps_existing_packages_and_starts_fresh_next_time(self):
+        first = self.bundle('alpha', ('alpha',))
+        last = self.bundle('zeta', ('zeta',))
+        path = self.catalog([first, last])
+        self.env['MARKER'] = str(self.home / 'marker')
+        result = self.run_host('--catalog', str(path), data=(
+            b'pkg load alpha\npkg load all\npkg load all\npkg loaded --json\nexit\n'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual([p['name'] for p in json.loads(result.stdout)['packages']],
+                         ['alpha', 'zeta'])
+        self.assertEqual((self.home / 'marker').read_text(), 'loaded\nloaded\n')
+        fresh = self.run_host('--catalog', str(path), '--loaded-json')
+        self.assertEqual(json.loads(fresh.stdout)['packages'], [])
+        self.assertEqual(sorted(p.name for p in
+            (self.home / '.mysh/pkgs').iterdir() if not p.name.startswith('.')),
+            ['alpha-1.0.0', 'zeta-1.0.0'])
+
+    def test_load_all_with_empty_catalog(self):
+        path = self.catalog([])
+        result = self.run_host('--catalog', str(path), data=b'pkg load all\nexit\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(result.stderr, b'')
+
+    def test_load_all_stops_at_failure_and_keeps_prior_loads(self):
+        first = self.bundle('alpha', ('alpha',))
+        broken = self.bundle('beta', ('beta',))
+        last = self.bundle('zeta', ('zeta',))
+        (self.home / broken['path'] / 'unlisted').write_text('bad')
+        path = self.catalog([first, broken, last])
+        self.env['MARKER'] = str(self.home / 'marker')
+        result = self.run_host('--catalog', str(path), data=(
+            b'pkg load all\npkg loaded --json\nexit\n'))
+        self.assertIn(b'beta', result.stderr)
+        self.assertEqual([p['name'] for p in json.loads(result.stdout)['packages']],
+                         ['alpha'])
+        self.assertEqual((self.home / 'marker').read_text(), 'loaded\n')
+        failed = self.run_host('--catalog', str(path), data=b'pkg load all\nexit\n')
+        self.assertEqual(failed.returncode, 1, failed.stderr)
 
     def test_invalid_bundle_data_does_not_run_constructor(self):
         entry = self.bundle()
@@ -186,7 +250,7 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
                 data['commands'][0]['usage'] = 'drift'
                 meta.write_text(json.dumps(data))
             result = self.run_host('--catalog', str(path), data=(
-                b':load sample\n:loaded --json\n:quit\n'))
+                b'pkg load sample\npkg loaded --json\nexit\n'))
             self.assertEqual(json.loads(result.stdout)['packages'], [])
             self.assertIn(b'cannot load bundle', result.stderr)
 
@@ -195,7 +259,7 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
         second = self.bundle('second', ('alpha', 'sample'))
         path = self.catalog([first, second])
         result = self.run_host('--catalog', str(path), data=(
-            b':load first\n:load second\n:loaded --json\nalpha\n:quit\n'))
+            b'pkg load first\npkg load second\npkg loaded --json\nalpha\nexit\n'))
         self.assertEqual(result.returncode, 127, result.stderr)
         self.assertEqual(json.loads(result.stdout)['packages'], [
             {'name': 'first', 'version': '1.0.0', 'commands': ['sample']}])
@@ -221,13 +285,15 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
 }
 ''')
         sources = ['module_pkg.c', 'cmd_metadata.c', 'module_usage.c',
-                   'pkg_store.c', 'pkg_fs.c', 'pkg_json.c', 'pkg_schema.c']
+                   'pkg_store.c', 'pkg_fs.c', 'pkg_json.c', 'pkg_schema.c',
+                   'pkg_inventory.c', 'pkg_list.c', 'pkg_native.c',
+                   'pkg_selection_core.c']
         subprocess.run(['cc', '-shared', '-fPIC', '-fvisibility=hidden',
                         '-Isrc', '-Ibuild/module-deps/argtable3/include',
                         str(source), *['src/' + s for s in sources],
                         '-Lbuild/module-deps/argtable3/lib', '-largtable3',
-                        '-lm', '-o', str(self.home / entry['path'] /
-                                        'lib/pkg.so')], cwd=ROOT, check=True)
+                        '-lm', '-lcrypto', '-o',
+                        str(self.home / entry['path'] / 'lib/pkg.so')], cwd=ROOT, check=True)
         return entry
 
     def test_pkg_schema3_install_loads_only_touched_target(self):
@@ -247,9 +313,9 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
         (store / '.active/foreign').write_text('1.0.0')
         (store / '.active/foreign').chmod(0o600)
         path = self.catalog([pkg])
-        script = (':load pkg\npkg list\n:loaded --json\n'
+        script = ('pkg load pkg\npkg list\npkg loaded --json\n'
                   'pkg install ' + str(self.home / target['path']) +
-                  '\n:loaded --json\ntarget\n:quit\n').encode()
+                  '\npkg loaded --json\ntarget\nexit\n').encode()
         result = self.run_host('--catalog', str(path), data=script)
         self.assertEqual(result.returncode, 7, result.stderr)
         inventories = [json.loads(line)['packages']
@@ -258,9 +324,9 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
         self.assertEqual([p['name'] for p in inventories[0]], ['pkg'])
         self.assertEqual([p['name'] for p in inventories[1]], ['pkg', 'target'])
         self.assertEqual((store / '.active/foreign').read_text(), '1.0.0')
-        script = (':load pkg\npkg use foreign 1.0.0\nforeign\n'
+        script = ('pkg load pkg\npkg use foreign 1.0.0\nforeign\n'
                   'pkg remove foreign\nforeign\npkg use foreign 1.0.0\n'
-                  'foreign\n:quit\n').encode()
+                  'foreign\nexit\n').encode()
         result = self.run_host('--catalog', str(path), data=script)
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stdout.count(b'ran\n'), 2)
@@ -288,11 +354,11 @@ aishell_module_entry_v1(const aishell_host_v1 *host) {
                                        stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, env=self.env,
                                        cwd=self.home)
-            os.write(master, b':quit\n')
+            os.write(master, b'exit\n')
             out, errors = process.communicate(timeout=10)
             self.assertEqual(process.returncode, 0, errors)
             self.assertIn(b'Available packages:', out)
-            self.assertIn(b'main> ', errors)
+            self.assertIn(b'$ ', errors)
         finally:
             os.close(master)
             os.close(slave)

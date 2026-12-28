@@ -9,4 +9,10 @@
  */
 int cmd_metadata_write(FILE *out, const cmd_spec_t *spec);
 
+/* Write Markdown for a structured command. Return 0 on success, -1 on error. */
+int cmd_metadata_write_markdown(FILE *out, const cmd_spec_t *spec);
+
+/* Render a sole, exact help export flag. Return -1 if not handled. */
+int cmd_help_export(const cmd_spec_t *spec, int argc, char **argv);
+
 #endif

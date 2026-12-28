@@ -1,0 +1,26 @@
+{
+  "models": [{
+    "slug": "gpt-6.1-sol",
+    "display_name": "AiShell proposal only",
+    "description": "No executable tools",
+    "default_reasoning_level": "low",
+    "supported_reasoning_levels": [{"effort": "low", "description": "Low"}],
+    "shell_type": "disabled",
+    "visibility": "list",
+    "supported_in_api": true,
+    "priority": 0,
+    "model_messages": {"instructions_template": "Return only one JSON object with name and arguments. Choose an exposed catalog tool matching the user query. Do not execute anything. No shell text."},
+    "include_skills_usage_instructions": false,
+    "include_plugin_usage_instructions": false,
+    "include_apps_usage_instructions": false,
+    "support_verbosity": false,
+    "default_verbosity": null,
+    "apply_patch_tool_type": null,
+    "truncation_policy": {"mode": "tokens", "limit": 1000},
+    "experimental_supported_tools": [],
+    "input_modalities": ["text"],
+    "supports_search_tool": false,
+    "node_repl_disabled": true,
+    "tool_mode": "direct"
+  }]
+}
